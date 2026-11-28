@@ -443,21 +443,46 @@ struct awaitable {
     return current_coro_handle_.promise().executor_;
   }
 
+ private:
+  static void start_detached(awaitable& owner) {
+    [[maybe_unused]] auto* owner_address = &owner;
+    auto handle = std::exchange(owner.current_coro_handle_, {});
+    handle.promise().awaitable_ = nullptr;
+    CORO_DEBUG_LIFECYCLE("awaitable: resume begin: %p, h: %p", owner_address, handle.address());
+    if (handle.done()) {
+      handle.destroy();
+    } else {
+      handle.resume();
+    }
+    CORO_DEBUG_LIFECYCLE("awaitable: resume end: %p, h: %p", owner_address, handle.address());
+  }
+
+  static std::function<void()> make_start_callback(awaitable& task, executor& exec) {
+    auto owner = std::make_shared<awaitable<T>>(std::move(task));
+    owner->current_coro_handle_.promise().executor_ = &exec;
+    return [owner = std::move(owner)] {
+      start_detached(*owner);
+    };
+  }
+
+ public:
   void detach(auto& executor) {
-    auto* exec_to_use = current_coro_handle_.promise().executor_ ? current_coro_handle_.promise().executor_ : &executor;
-    auto owner = std::make_shared<awaitable<T>>(std::move(*this));
-    owner->current_coro_handle_.promise().executor_ = exec_to_use;
-    exec_to_use->dispatch([coro = std::move(owner)]() mutable {
-      CORO_DEBUG_LIFECYCLE("awaitable: resume begin: %p, h: %p", coro.get(), coro->current_coro_handle_.address());
-      auto handle = std::exchange(coro->current_coro_handle_, {});
-      handle.promise().awaitable_ = nullptr;
-      if (handle.done()) {
-        handle.destroy();
-      } else {
-        handle.resume();
-      }
-      CORO_DEBUG_LIFECYCLE("awaitable: resume end: %p, h: %p", coro.get(), handle.address());
+    auto* exec = current_coro_handle_.promise().executor_ ? current_coro_handle_.promise().executor_ : &executor;
+#if defined(__cpp_rtti) || defined(_CPPRTTI)
+    exec->dispatch_detached({
+        this,
+        [](void* owner, coro::executor& selected) {
+          auto& task = *static_cast<awaitable*>(owner);
+          task.current_coro_handle_.promise().executor_ = &selected;
+          start_detached(task);
+        },
+        [](void* owner, coro::executor& selected) {
+          return make_start_callback(*static_cast<awaitable*>(owner), selected);
+        },
     });
+#else
+    exec->dispatch(make_start_callback(*this, *exec));
+#endif
   }
 
 #ifndef CORO_DISABLE_EXCEPTION

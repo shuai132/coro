@@ -11,6 +11,12 @@ class executor_loop : public executor_poll {
   std::condition_variable condition_;
   bool waiting_ = false;  // Protected by queue_mutex_, including the transition into wait().
 
+#if defined(__cpp_rtti) || defined(_CPPRTTI)
+  void dispatch_detached(const detached_task& task) override {
+    dispatch_builtin_detached<executor_loop>(task);
+  }
+#endif
+
  protected:
   void notify_waiters(bool stopping) override {
     if (!waiting_) {

@@ -116,7 +116,8 @@ struct frame_parameter {
   }
 };
 
-struct retaining_start_executor : executor_poll {
+template <typename EXECUTOR>
+struct retaining_start_executor : EXECUTOR {
   std::function<void()> pending_;
 
   void dispatch(std::function<void()> callback) override {
@@ -129,10 +130,12 @@ async<void> detached_start([[maybe_unused]] frame_parameter parameter, executor&
   completed = true;
 }
 
+template <typename EXECUTOR>
 void test_detach_queued_start_ownership() {
   for (bool discard : {false, true}) {
-    retaining_start_executor selected;
-    retaining_start_executor fallback;
+    retaining_start_executor<EXECUTOR> selected;
+    retaining_start_executor<EXECUTOR> fallback;
+    ASSERT(selected.poll_one() == 0);
     int live = 0;
     bool completed = false;
     auto task = detached_start(frame_parameter{live}, selected, completed).bind_executor(selected);
@@ -149,6 +152,62 @@ void test_detach_queued_start_ownership() {
     ASSERT(live == 0);
     check_coro_leak();
   }
+}
+
+template <typename EXECUTOR>
+void test_detach_cross_thread_start_ownership() {
+  int live = 0;
+  bool completed = false;
+  {
+    EXECUTOR exec;
+    ASSERT(exec.poll_one() == 0);
+    auto submit = [&] {
+      std::thread producer([&] {
+        detached_start(frame_parameter{live}, exec, completed).detach(exec);
+      });
+      producer.join();
+    };
+
+    submit();
+    ASSERT(live == 1 && !completed);
+    ASSERT(exec.poll_one() == 1);
+    ASSERT(live == 0 && completed);
+
+    completed = false;
+    submit();
+    exec.stop();
+    ASSERT(exec.poll_one() == 0);
+    ASSERT(live == 1 && !completed);
+
+    submit();  // The stopped executor discards the new startup and keeps the previously queued one.
+    ASSERT(live == 1 && !completed);
+  }
+  ASSERT(live == 0 && !completed);
+  check_coro_leak();
+}
+
+struct retaining_post_executor : executor_loop {
+  std::function<void()> pending_;
+
+  void post(std::function<void()> callback) override {
+    pending_ = std::move(callback);
+  }
+};
+
+void test_detach_cross_thread_uses_overridden_post() {
+  retaining_post_executor exec;
+  ASSERT(exec.poll_one() == 0);
+  int live = 0;
+  bool completed = false;
+  std::thread producer([&] {
+    detached_start(frame_parameter{live}, exec, completed).detach(exec);
+  });
+  producer.join();
+  ASSERT(exec.pending_ && live == 1 && !completed);
+  ASSERT(exec.poll_one() == 0);
+  exec.pending_();
+  ASSERT(live == 0 && completed);
+  check_coro_leak();
 }
 
 async<void> gated_child_without_executor(event_st& gate) {
@@ -799,7 +858,11 @@ void test_aligned_promise() {
 #endif
 
 int main() {
-  test_detach_queued_start_ownership();
+  test_detach_queued_start_ownership<executor_poll>();
+  test_detach_queued_start_ownership<executor_loop>();
+  test_detach_cross_thread_start_ownership<executor_poll>();
+  test_detach_cross_thread_start_ownership<executor_loop>();
+  test_detach_cross_thread_uses_overridden_post();
   for (bool worker : {false, true}) {
     retained_child_test::run<int>(false, worker);
     retained_child_test::run<void>(false, worker);

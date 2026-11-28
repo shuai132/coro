@@ -5,6 +5,11 @@
 // #define CORO_DEBUG_LEAK_LOG LOG
 // #define CORO_DEBUG_LIFECYCLE LOG
 
+// User-provided log hooks may allocate during startup and frame destruction.
+#if !defined(CORO_DISABLE_EXCEPTION) && !defined(CORO_DEBUG_LIFECYCLE) && !defined(CORO_DEBUG_LEAK_LOG) && (defined(__cpp_rtti) || defined(_CPPRTTI))
+#define CORO_TEST_INLINE_DETACH_ALLOCATIONS
+#endif
+
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -44,9 +49,42 @@ static_assert(!std::is_default_constructible_v<executor_base>);
 static_assert(std::is_base_of_v<executor_poll, executor_loop>);
 
 #ifndef CORO_DISABLE_EXCEPTION
-// Fault injection is confined to the thread performing the timer insertion.
+// Limit allocation fault injection to the thread running the test.
 thread_local bool fail_next_task_allocation = false;
 thread_local int task_allocations_before_failure = 0;
+
+#ifdef CORO_TEST_INLINE_DETACH_ALLOCATIONS
+async<void> mark_detached_start(bool& started) {
+  started = true;
+  co_return;
+}
+
+template <typename EXECUTOR>
+void test_inline_detach_does_not_allocate() {
+  EXECUTOR exec;
+  ASSERT(exec.poll_one() == 0);
+  for (bool stopped : {false, true}) {
+    if (stopped) {
+      exec.stop();
+    }
+    bool started = false;
+    auto task = mark_detached_start(started);
+
+    task_allocations_before_failure = 0;
+    fail_next_task_allocation = true;
+    try {
+      task.detach(exec);
+    } catch (const std::bad_alloc&) {
+      ASSERT(false && "inline detach allocated after the frame was created");
+    }
+
+    ASSERT(std::exchange(fail_next_task_allocation, false));
+    ASSERT(started);
+    ASSERT(!task.current_coro_handle_);
+    check_coro_leak();
+  }
+}
+#endif
 
 CORO_TEST_NOINLINE void* operator new(std::size_t size) {
   if (fail_next_task_allocation) {
@@ -1197,15 +1235,22 @@ async<void> poll_one_suspended_task(bool& completed) {
 }
 
 void test_poll_one_coroutine_steps() {
-  executor_poll exec;
-  bool completed = false;
-  poll_one_suspended_task(completed).detach(exec);
-  ASSERT(exec.poll_one() == 1);
-  ASSERT(!completed);
-  ASSERT(exec.poll_one() == 1);
-  ASSERT(completed);
-  ASSERT(exec.poll_one() == 0);
-  check_coro_leak();
+  for (bool bound : {false, true}) {
+    executor_poll exec;
+    if (bound) {
+      ASSERT(exec.poll_one() == 0);
+    }
+    bool completed = false;
+    poll_one_suspended_task(completed).detach(exec);
+    if (!bound) {
+      ASSERT(exec.poll_one() == 1);
+    }
+    ASSERT(!completed);
+    ASSERT(exec.poll_one() == 1);
+    ASSERT(completed);
+    ASSERT(exec.poll_one() == 0);
+    check_coro_leak();
+  }
 }
 
 #ifndef CORO_DISABLE_EXCEPTION
@@ -1314,6 +1359,10 @@ int main() {
     }
   }
 #ifndef CORO_DISABLE_EXCEPTION
+#ifdef CORO_TEST_INLINE_DETACH_ALLOCATIONS
+  test_inline_detach_does_not_allocate<executor_poll>();
+  test_inline_detach_does_not_allocate<executor_loop>();
+#endif
   test_repeated_post_reuses_callback_storage();
   test_failed_timer_cleanup_reenters_executor<executor_poll>();
   test_failed_timer_cleanup_reenters_executor<executor_poll>(1);

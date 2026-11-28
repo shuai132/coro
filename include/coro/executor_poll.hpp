@@ -6,6 +6,10 @@
 #include <functional>
 #include <utility>
 
+#if defined(__cpp_rtti) || defined(_CPPRTTI)
+#include <typeinfo>
+#endif
+
 #include "executor_base.hpp"
 
 namespace coro {
@@ -19,6 +23,29 @@ class executor_poll : public executor_base {
     static thread_local unsigned char token;
     return reinterpret_cast<std::uintptr_t>(&token);
   }
+
+  bool running_on_poll_thread() const noexcept {
+    return running_thread_token_.load(std::memory_order_acquire) == current_thread_token();
+  }
+
+#if defined(__cpp_rtti) || defined(_CPPRTTI)
+  template <typename EXECUTOR>
+  void dispatch_builtin_detached(const detached_task& task) {
+    // Derived executors may override dispatch() or post().
+    if (typeid(*this) != typeid(EXECUTOR)) {
+      executor::dispatch_detached(task);
+    } else if (running_on_poll_thread()) {
+      task.start_(task.awaitable_, *this);
+    } else {
+      executor_base::post(task.make_callback_(task.awaitable_, *this));
+    }
+  }
+
+ private:
+  void dispatch_detached(const detached_task& task) override {
+    dispatch_builtin_detached<executor_poll>(task);
+  }
+#endif
 
  public:
   executor_poll() = default;
@@ -49,7 +76,7 @@ class executor_poll : public executor_base {
   // After the first poll_one(), dispatch inline on that fixed thread, including between polls and after stop().
   // Other callers use post(), which rejects submissions after stop().
   void dispatch(std::function<void()> fn) override {
-    if (running_thread_token_.load(std::memory_order_acquire) == current_thread_token()) {
+    if (running_on_poll_thread()) {
       fn();
     } else {
       post(std::move(fn));
