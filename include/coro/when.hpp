@@ -583,13 +583,14 @@ struct when_any_awaiter_impl {
   shared_ptr<State> state_;
 
   bool await_ready() const noexcept {
-    return state_->completed.load();
+    return state_->completed.load(std::memory_order_acquire);
   }
 
   bool await_suspend(std::coroutine_handle<> h) {
     std::lock_guard<when_mutex> lock(state_->mtx);
     state_->parent_handle = h;
-    return !state_->completed.load();
+    // Completion writes happen under state_->mtx, which already provides acquire-release synchronization.
+    return !state_->completed.load(std::memory_order_relaxed);
   }
 
   ResultType await_resume() {
@@ -609,13 +610,14 @@ struct when_any_awaiter_impl<State, ResultType, true> {
   shared_ptr<State> state_;
 
   bool await_ready() const noexcept {
-    return state_->completed.load();
+    return state_->completed.load(std::memory_order_acquire);
   }
 
   bool await_suspend(std::coroutine_handle<> h) {
     std::lock_guard<when_mutex> lock(state_->mtx);
     state_->parent_handle = h;
-    return !state_->completed.load();
+    // Completion writes happen under state_->mtx, which already provides acquire-release synchronization.
+    return !state_->completed.load(std::memory_order_relaxed);
   }
 
   ResultType await_resume() {
@@ -647,6 +649,9 @@ awaitable<when_any_result<awaitable_result_t<Awaitables>...>> when_any_impl(std:
   co_await when_any_init_state_awaiter<state_type>{state};
 
   // Launch all tasks
+#ifndef CORO_DISABLE_EXCEPTION
+  std::exception_ptr launch_failure;
+#endif
   auto launch_task = [&]<size_t I, typename Aw>(executor* parent_exec, Aw& aw) {
     auto* exec = aw.get_executor() ? aw.get_executor() : parent_exec;
     assert(exec && "when_any requires an executor unless every child awaitable is already bound to one");
@@ -656,7 +661,18 @@ awaitable<when_any_result<awaitable_result_t<Awaitables>...>> when_any_impl(std:
 #endif
     task.bind_executor(*exec).detach(*exec);
   };
-  (launch_task.template operator()<Is>(state->parent_exec, awaitables), ...);
+#ifndef CORO_DISABLE_EXCEPTION
+  try {
+#endif
+    (launch_task.template operator()<Is>(state->parent_exec, awaitables), ...);
+#ifndef CORO_DISABLE_EXCEPTION
+  } catch (...) {
+    launch_failure = std::current_exception();
+  }
+  if (launch_failure) {
+    state->set_exception(std::exchange(launch_failure, {}));
+  }
+#endif
 
   // Wait for first to complete
   co_return co_await when_any_awaiter<state_type, result_type, awaitable_result_t<Awaitables>...>{state};

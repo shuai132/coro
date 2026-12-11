@@ -323,6 +323,61 @@ async<void> await_rejected_when_launch(rejected_when_executor& executor, bool& c
   completed = true;
 }
 
+struct partial_reject_when_executor : executor_poll {
+  int reject_dispatch_at = 0;
+  int dispatch_calls = 0;
+
+  void dispatch(std::function<void()> task) override {
+    if (++dispatch_calls == reject_dispatch_at) {
+      throw std::bad_alloc();
+    }
+    executor_poll::dispatch(std::move(task));
+  }
+};
+
+async<int> when_any_immediate_value(int value) {
+  co_return value;
+}
+
+async<int> when_any_waiting_value(event_st& gate, int value) {
+  co_await gate.wait();
+  co_return value;
+}
+
+async<void> await_when_any_partial_launch_failure(partial_reject_when_executor& executor, bool first_completes_sync, bool& completed) {
+  event_st gate;
+  executor.dispatch_calls = 0;
+  executor.reject_dispatch_at = 2;  // First child launches, second child's dispatch fails.
+  if (first_completes_sync) {
+    auto res = co_await when_any(when_any_immediate_value(77), when_any_waiting_value(gate, 88));
+    ASSERT(res.index == 0);
+    ASSERT(res.get<0>() == 77);
+  } else {
+    bool caught = false;
+    try {
+      (void)co_await when_any(when_any_waiting_value(gate, 77), when_any_immediate_value(88));
+    } catch (const std::bad_alloc&) {
+      caught = true;
+    }
+    ASSERT(caught);
+    gate.set();
+  }
+  completed = true;
+}
+
+void test_when_any_partial_launch_failure() {
+  for (bool first_completes_sync : {true, false}) {
+    partial_reject_when_executor executor;
+    bool completed = false;
+    spawn(executor, await_when_any_partial_launch_failure(executor, first_completes_sync, completed));
+    for (int attempt = 0; attempt < 100 && (!completed || executor.poll_one() > 0); ++attempt) {
+      executor.poll_one();
+    }
+    ASSERT(completed);
+    check_coro_leak();
+  }
+}
+
 template <bool ANY>
 void test_rejected_when_launch() {
   rejected_when_executor executor;
@@ -1194,6 +1249,7 @@ int main() {
 #ifndef CORO_DISABLE_EXCEPTION
   test_rejected_when_launch<false>();
   test_rejected_when_launch<true>();
+  test_when_any_partial_launch_failure();
 #endif
   test_nested_when<false, void>();
   test_nested_when<false, int>();
