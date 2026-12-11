@@ -321,6 +321,17 @@ if (CORO_BUILD_EXAMPLES)
     endforeach ()
 endif ()
 
+# Zero-dependency local microbenchmarks (no external network fetch required).
+option(CORO_BUILD_MICROBENCH "Build standalone zero-dependency microbenchmarks" OFF)
+if (CORO_BUILD_MICROBENCH)
+    add_executable(coro_microbench benchmark/microbench.cpp)
+    target_link_libraries(coro_microbench PRIVATE ${PROJECT_NAME})
+
+    add_executable(coro_microbench_frame_cache benchmark/microbench.cpp)
+    target_link_libraries(coro_microbench_frame_cache PRIVATE ${PROJECT_NAME})
+    target_compile_definitions(coro_microbench_frame_cache PRIVATE CORO_ENABLE_FRAME_CACHE)
+endif ()
+
 # Optional comparisons; dependencies are fetched only when explicitly enabled.
 option(CORO_BUILD_BENCHMARKS "Build comparisons with async_simple and standalone Asio" OFF)
 if (CORO_BUILD_BENCHMARKS)
