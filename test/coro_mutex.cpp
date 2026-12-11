@@ -222,7 +222,24 @@ async<void> mutex_race_condition_test() {
   LOG("Race condition test passed: OK");
 }
 
+async<void> mutex_guard_move_test() {
+  coro::mutex mtx1;
+  coro::mutex mtx2;
+  coro::mutex::lock_guard guard;
+  ASSERT(!guard.owns_lock() && !guard);
+  guard = co_await mtx1.scoped_lock();
+  ASSERT(guard.owns_lock() && static_cast<bool>(guard) && mtx1.is_locked());
+  guard = co_await mtx2.scoped_lock();
+  ASSERT(!mtx1.is_locked() && mtx2.is_locked() && guard.owns_lock());
+  guard.unlock();
+  ASSERT(!guard.owns_lock() && !mtx2.is_locked());
+}
+
 async<void> run_all_tests() {
+  {
+    co_await mutex_guard_move_test();
+    LOG("Guard move test completed");
+  }
   {
     // Run basic functionality test first
     co_await mutex_basic_test();

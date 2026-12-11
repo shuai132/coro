@@ -16,6 +16,20 @@
 
 namespace coro {
 
+namespace detail {
+
+template <bool MAY_THROW_UNLOCK>
+struct cv_unlock_exception_storage {};
+
+#ifndef CORO_DISABLE_EXCEPTION
+template <>
+struct cv_unlock_exception_storage<true> {
+  std::exception_ptr unlock_exception_{};
+};
+#endif
+
+}  // namespace detail
+
 // Coroutine-safe condition variable, similar to Go's sync.Cond
 // Must be used with coro::mutex
 // Note: Unlike Go's cond.Wait(), after being notified, you need to manually re-acquire the lock
@@ -55,14 +69,15 @@ struct condition_variable_t {
   // When resumed by notify, the mutex is NOT automatically re-acquired
   // You must manually re-acquire the lock after wait returns
   // Similar to Go's cond.Wait()
-  struct wait_awaitable {
+  template <typename MutexType>
+  struct wait_awaitable : detail::cv_unlock_exception_storage<!noexcept(std::declval<MutexType&>().unlock())> {
+    static constexpr bool kMayThrowUnlock = !noexcept(std::declval<MutexType&>().unlock());
+
     condition_variable_t* cv_;
-    void* mtx_{};                 // Type-erased mutex pointer
-    void (*unlock_fn_)(void*){};  // Function pointer to unlock
+    MutexType* mtx_;
     waiter_node node_{};
-#ifndef CORO_DISABLE_EXCEPTION
-    std::exception_ptr unlock_exception_{};
-#endif
+
+    wait_awaitable(condition_variable_t* cv, MutexType* mtx) noexcept : cv_(cv), mtx_(mtx) {}
 
     bool await_ready() noexcept {
       // Never ready - always suspend to release lock
@@ -72,7 +87,6 @@ struct condition_variable_t {
     template <typename Promise>
     bool await_suspend(std::coroutine_handle<Promise> h) {
       auto* mtx = mtx_;
-      auto unlock_fn = unlock_fn_;
 
       // Initialize the node
       node_.handle = h;
@@ -96,18 +110,22 @@ struct condition_variable_t {
 
       // Release the user's mutex before this waiter is allowed to resume.
 #ifndef CORO_DISABLE_EXCEPTION
-      try {
-#endif
-        unlock_fn(mtx);
-#ifndef CORO_DISABLE_EXCEPTION
-      } catch (...) {
-        unlock_exception_ = std::current_exception();
-        if (cv_->remove_waiter(&node_)) {
-          return false;
+      if constexpr (kMayThrowUnlock) {
+        try {
+          mtx->unlock();
+        } catch (...) {
+          this->unlock_exception_ = std::current_exception();
+          if (cv_->remove_waiter(&node_)) {
+            return false;
+          }
+          // A notifier already owns the node. Finish the handoff before propagating,
+          // so unwinding cannot destroy a frame that the notifier still accesses.
         }
-        // A notifier already owns the node. Finish the handoff before propagating,
-        // so unwinding cannot destroy a frame that the notifier still accesses.
+      } else {
+        mtx->unlock();
       }
+#else
+      mtx->unlock();
 #endif
 
       // Publish suspension only after all mutex operations return. A notification can now destroy this awaiter.
@@ -117,11 +135,15 @@ struct condition_variable_t {
     void await_resume()
 #ifdef CORO_DISABLE_EXCEPTION
         noexcept
+#else
+        noexcept(!kMayThrowUnlock)
 #endif
     {
 #ifndef CORO_DISABLE_EXCEPTION
-      if (auto error = std::exchange(unlock_exception_, {})) {
-        std::rethrow_exception(error);
+      if constexpr (kMayThrowUnlock) {
+        if (auto error = std::exchange(this->unlock_exception_, {})) {
+          std::rethrow_exception(error);
+        }
       }
 #endif
       // Mutex has been released, not re-acquired
@@ -136,9 +158,7 @@ struct condition_variable_t {
   // Works with coro::mutex and compatible types providing unlock().
   template <typename MutexType>
   auto wait(MutexType& mtx) noexcept {
-    return wait_awaitable{this, static_cast<void*>(&mtx), [](void* m) {
-                            static_cast<MutexType*>(m)->unlock();
-                          }};
+    return wait_awaitable<MutexType>{this, &mtx};
   }
 
   // Wait with predicate - waits until the predicate returns true

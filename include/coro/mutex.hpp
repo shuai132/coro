@@ -57,6 +57,53 @@ struct mutex_t {
     return state_.compare_exchange_strong(old_value, nullptr, std::memory_order_acquire, std::memory_order_relaxed);
   }
 
+  // RAII-style lock guard that unlocks when destroyed
+  class lock_guard {
+   public:
+    lock_guard() noexcept : mutex_(nullptr) {}
+    explicit lock_guard(mutex_t* m) noexcept : mutex_(m) {}
+
+    ~lock_guard() {
+      unlock();
+    }
+
+    // Manually unlock the mutex
+    void unlock() noexcept {
+      if (auto* mutex = std::exchange(mutex_, nullptr)) {
+        // Resuming an unbound waiter can destroy this guard inline.
+        mutex->unlock();
+      }
+    }
+
+    [[nodiscard]] bool owns_lock() const noexcept {
+      return mutex_ != nullptr;
+    }
+
+    explicit operator bool() const noexcept {
+      return owns_lock();
+    }
+
+    // Move semantics - transfer ownership
+    lock_guard(lock_guard&& other) noexcept : mutex_(std::exchange(other.mutex_, nullptr)) {}
+
+    lock_guard& operator=(lock_guard&& other) noexcept {
+      if (this != &other) {
+        // Transfer ownership before unlocking, since resuming an unbound waiter may destroy this guard inline.
+        if (auto* old_mutex = std::exchange(mutex_, std::exchange(other.mutex_, nullptr))) {
+          old_mutex->unlock();
+        }
+      }
+      return *this;
+    }
+
+    // Disable copy
+    lock_guard(const lock_guard&) = delete;
+    lock_guard& operator=(const lock_guard&) = delete;
+
+   private:
+    mutex_t* mutex_;
+  };
+
   struct lock_awaitable {
     mutex_t* m_;
     waiter_node node_{};  // Node lives as long as the awaitable (part of coroutine frame)
@@ -75,24 +122,10 @@ struct mutex_t {
     void await_resume() noexcept {}
   };
 
-  struct scoped_lock_awaitable {
-    mutex_t* m_;
-    waiter_node node_{};  // Node lives as long as the awaitable (part of coroutine frame)
-
-    bool await_ready() noexcept {
-      return m_->try_lock();
-    }
-
-    template <typename Promise>
-    bool await_suspend(std::coroutine_handle<Promise> h) noexcept {
-      node_.handle = h;
-      node_.exec = h.promise().executor_;
-      return m_->lock_async_impl(&node_);
-    }
-
+  struct scoped_lock_awaitable : lock_awaitable {
     auto await_resume() noexcept {
       // Return a RAII-style guard that releases the lock when destroyed
-      return lock_guard{m_};
+      return lock_guard{this->m_};
     }
   };
 
@@ -105,7 +138,7 @@ struct mutex_t {
   // RAII-style scoped lock that returns a lock_guard
   // Usage: auto guard = co_await mutex.scoped_lock();
   auto scoped_lock() noexcept {
-    return scoped_lock_awaitable{this};
+    return scoped_lock_awaitable{{this}};
   }
 
   // Unlock the mutex
@@ -192,37 +225,6 @@ struct mutex_t {
   // Linked-list of waiters in FIFO order
   // Only the current lock holder is allowed to access this member
   waiter_node* waiters_;
-
- public:
-  // RAII-style lock guard that unlocks when destroyed
-  class lock_guard {
-   public:
-    explicit lock_guard(mutex_t* m) noexcept : mutex_(m) {}
-
-    ~lock_guard() {
-      unlock();
-    }
-
-    // Manually unlock the mutex
-    void unlock() noexcept {
-      if (auto* mutex = std::exchange(mutex_, nullptr)) {
-        // Resuming an unbound waiter can destroy this guard inline.
-        mutex->unlock();
-      }
-    }
-
-    // Move semantics - transfer ownership
-    lock_guard(lock_guard&& other) noexcept : mutex_(other.mutex_) {
-      other.mutex_ = nullptr;
-    }
-
-    // Disable copy
-    lock_guard(const lock_guard&) = delete;
-    lock_guard& operator=(const lock_guard&) = delete;
-
-   private:
-    mutex_t* mutex_;
-  };
 };
 
 // Type aliases for convenience

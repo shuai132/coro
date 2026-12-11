@@ -18,6 +18,8 @@
 
 using namespace coro;
 
+static_assert(noexcept(std::declval<condition_variable&>().wait(std::declval<coro::mutex&>()).await_resume()));
+
 #ifndef CORO_DISABLE_EXCEPTION
 struct failing_unlock_mutex {
   std::function<void()> before_failure_;
