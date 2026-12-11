@@ -293,6 +293,11 @@ void test_wide_sleep_duration_conversion() {
 }
 #endif
 
+static_assert(sizeof(decltype(sleep(1ms))) == sizeof(uint64_t));
+static_assert(sizeof(decltype(delay(1))) == sizeof(uint64_t));
+static_assert(noexcept(sleep(std::declval<std::chrono::milliseconds>())));
+static_assert(noexcept(delay(1)));
+
 void test_sleep_duration_conversion() {
   recording_timer_executor exec;
   bool completed = false;

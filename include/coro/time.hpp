@@ -47,7 +47,7 @@ inline uint64_t scale_duration_remainder(uint64_t value, uint64_t numerator, uin
 }
 
 template <typename REP, typename PERIOD>
-uint64_t sleep_duration_ns(std::chrono::duration<REP, PERIOD> duration) {
+uint64_t sleep_duration_ns(std::chrono::duration<REP, PERIOD> duration) noexcept {
   constexpr auto max_ns = static_cast<uint64_t>(std::chrono::nanoseconds::max().count());
   if (!(duration > duration.zero())) {
     return 0;
@@ -104,25 +104,39 @@ uint64_t sleep_duration_ns(std::chrono::duration<REP, PERIOD> duration) {
   }
 }
 
+struct sleep_awaiter {
+  uint64_t delay_ns_;
+
+  [[nodiscard]] bool await_ready() const noexcept {
+    return false;
+  }
+
+  template <typename Promise>
+  void await_suspend(std::coroutine_handle<Promise> handle) const {
+    auto* exec = handle.promise().executor_;
+    assert(exec && "executor must be set before using sleep");
+    exec->post_delayed_ns(detail::resume_task{handle}, delay_ns_);
+  }
+
+  void await_resume() const noexcept {}
+};
+
 }  // namespace detail
 
 template <typename Rep, typename Period>
-inline callback_awaiter<void> sleep(std::chrono::duration<Rep, Period> duration) {
-  auto ns = detail::sleep_duration_ns(duration);
-  return callback_awaiter<void>([ns](auto executor, auto callback) {
-    executor->post_delayed_ns(std::move(callback), ns);
-  });
+[[nodiscard]] inline detail::sleep_awaiter sleep(std::chrono::duration<Rep, Period> duration) noexcept {
+  return detail::sleep_awaiter{detail::sleep_duration_ns(duration)};
 }
 
-inline callback_awaiter<void> delay(uint64_t ms) {
+[[nodiscard]] inline detail::sleep_awaiter delay(uint64_t ms) noexcept {
   using nanoseconds = std::chrono::nanoseconds;
   constexpr auto max_ns = static_cast<uint64_t>(nanoseconds::max().count());
   auto ns = ms > max_ns / 1000000 ? max_ns : ms * 1000000;
-  return sleep(nanoseconds(static_cast<nanoseconds::rep>(ns)));
+  return detail::sleep_awaiter{ns};
 }
 
 template <typename Rep, typename Period>
-inline auto operator co_await(std::chrono::duration<Rep, Period> duration) {
+[[nodiscard]] inline detail::sleep_awaiter operator co_await(std::chrono::duration<Rep, Period> duration) noexcept {
   return sleep(duration);
 }
 
