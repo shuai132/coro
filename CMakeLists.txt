@@ -229,6 +229,10 @@ if (CORO_BUILD_TEST AND NOT CORO_SINGLE_THREAD)
     set(TARGET_NAME ${PROJECT_NAME}_wait_group_mt)
     _coro_add_unit_test(${TARGET_NAME} test/coro_wait_group_mt.cpp)
 
+    # test async_scope
+    set(TARGET_NAME ${PROJECT_NAME}_async_scope)
+    _coro_add_unit_test(${TARGET_NAME} test/coro_async_scope.cpp)
+
     # test latch
     set(TARGET_NAME ${PROJECT_NAME}_latch)
     _coro_add_unit_test(${TARGET_NAME} test/coro_latch.cpp)

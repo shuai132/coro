@@ -24,6 +24,9 @@
 // wait_group
 #include "coro/wait_group.hpp"
 
+// async_scope
+#include "coro/async_scope.hpp"
+
 // latch
 #include "coro/latch.hpp"
 
