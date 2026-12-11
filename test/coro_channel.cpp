@@ -3,6 +3,7 @@
 // #define CORO_DISABLE_EXCEPTION
 #include <array>
 #include <atomic>
+#include <cstdint>
 #include <cstdlib>
 #include <functional>
 #include <memory>
@@ -1494,7 +1495,66 @@ async<void> run_all_tests() {
   LOG("Multiple producers/consumers test passed");
 }
 
+struct ring_value {
+  int value;
+  int* live_count;
+
+  ring_value(int v, int& live) : value(v), live_count(&live) {
+    ++(*live_count);
+  }
+  ring_value(ring_value&& other) noexcept : value(other.value), live_count(std::exchange(other.live_count, nullptr)) {}
+  ring_value(const ring_value&) = delete;
+  ring_value& operator=(const ring_value&) = delete;
+  ring_value& operator=(ring_value&&) = delete;
+  ~ring_value() {
+    if (live_count) {
+      --(*live_count);
+    }
+  }
+};
+
+struct alignas(64) aligned_ring_value : ring_value {
+  using ring_value::ring_value;
+};
+
+async<void> test_channel_ring_buffer_wraparound(int& live) {
+  channel_st<ring_value> ch(3);
+  for (int round = 0; round < 10; ++round) {
+    ASSERT(co_await ch.send(ring_value{round * 3 + 0, live}));
+    ASSERT(co_await ch.send(ring_value{round * 3 + 1, live}));
+    auto v0 = co_await ch.recv();
+    ASSERT(v0.has_value() && v0->value == round * 3 + 0);
+    ASSERT(co_await ch.send(ring_value{round * 3 + 2, live}));
+    ASSERT(ch.size() == 2);
+    auto v1 = co_await ch.recv();
+    auto v2 = co_await ch.recv();
+    ASSERT(v1.has_value() && v1->value == round * 3 + 1);
+    ASSERT(v2.has_value() && v2->value == round * 3 + 2);
+    ASSERT(ch.empty());
+  }
+  // Leave one item buffered when channel is destroyed to verify destructor cleans up live slots.
+  ASSERT(co_await ch.send(ring_value{999, live}));
+  ASSERT(live == 1);
+}
+
 int main() {
+  {
+    int live = 0;
+    // Check ring storage alignment without relying on the compiler to align coroutine frames.
+    detail::fixed_ring_buffer<aligned_ring_value> buf(3);
+    buf.emplace(1, live);
+    ASSERT(reinterpret_cast<std::uintptr_t>(&buf.front()) % alignof(aligned_ring_value) == 0);
+    buf.pop();
+    ASSERT(live == 0);
+
+    executor_loop exec;
+    test_channel_ring_buffer_wraparound(live).detach(exec, [&] {
+      exec.stop();
+    });
+    exec.run_loop();
+    ASSERT(live == 0);
+    check_coro_leak();
+  }
   test_receive_lock_count_and_close();
   test_channel_awaiter_value_moves<channel_mt<counted_channel_value>>();
   test_channel_awaiter_value_moves<channel_st<counted_channel_value>>();

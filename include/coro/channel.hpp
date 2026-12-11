@@ -5,13 +5,13 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <queue>
 #include <type_traits>
 #include <utility>
 
 #include "coro/coro.hpp"
 #include "coro/detail/atomic_st.hpp"
 #include "coro/detail/resume.hpp"
+#include "coro/detail/ring_buffer.hpp"
 #include "coro/detail/shared_ptr_st.hpp"
 #include "coro/detail/thread_support.hpp"
 #include "coro/dummy_mutex.hpp"
@@ -30,19 +30,15 @@ struct channel {
 
  private:
   struct state {
-    explicit state(size_t capacity) : capacity_(capacity) {
-      if (capacity_ > 0) {
-        buffer_.emplace();
-      }
-    }
+    explicit state(size_t capacity) : capacity_(capacity), buffer_(capacity) {}
 
     bool buffer_empty() const noexcept {
-      return !buffer_ || buffer_->empty();
+      return buffer_.empty();
     }
 
     size_t capacity_;
     mutable MUTEX mutex_;
-    std::optional<std::queue<T>> buffer_;        // Only buffered channels need message storage.
+    detail::fixed_ring_buffer<T> buffer_;        // Only buffered channels allocate message storage.
     send_awaitable* send_queue_head_ = nullptr;  // Head of waiting senders linked list
     send_awaitable* send_queue_tail_ = nullptr;  // Tail of waiting senders linked list
     recv_awaitable* recv_queue_head_ = nullptr;  // Head of waiting receivers linked list
@@ -126,9 +122,9 @@ struct channel {
       }
 
       // A failed receive refill may leave space while older senders are still queued.
-      if (state->capacity_ > 0 && state->send_queue_head_ == nullptr && state->buffer_->size() < state->capacity_) {
+      if (state->capacity_ > 0 && state->send_queue_head_ == nullptr && state->buffer_.size() < state->capacity_) {
         // Put data in buffer, sender can proceed immediately
-        state->buffer_->push(std::move(value_));
+        state->buffer_.push(std::move(value_));
         delivered_ = true;
         return false;  // Don't suspend
       }
@@ -263,13 +259,13 @@ struct channel {
 
       // Check buffer
       if (!state->buffer_empty()) {
-        pending_value_.emplace(std::move(state->buffer_->front()));
-        state->buffer_->pop();
+        pending_value_.emplace(std::move(state->buffer_.front()));
+        state->buffer_.pop();
 
         // After reading from buffer, check if there are waiting senders to move to buffer
-        if (state->send_queue_head_ != nullptr && state->buffer_->size() < state->capacity_) {
+        if (state->send_queue_head_ != nullptr && state->buffer_.size() < state->capacity_) {
           auto* sender_awaiter = state->send_queue_head_;
-          state->buffer_->push(std::move(sender_awaiter->value_));
+          state->buffer_.push(std::move(sender_awaiter->value_));
           state->send_queue_head_ = sender_awaiter->next_;
           if (state->send_queue_head_ == nullptr) {
             state->send_queue_tail_ = nullptr;
@@ -418,12 +414,12 @@ struct channel {
 
   bool full() const noexcept(noexcept(std::declval<MUTEX&>().lock())) {
     std::lock_guard<MUTEX> lock(state_->mutex_);
-    return state_->capacity_ > 0 && state_->buffer_->size() >= state_->capacity_;
+    return state_->capacity_ > 0 && state_->buffer_.size() >= state_->capacity_;
   }
 
   size_t size() const noexcept(noexcept(std::declval<MUTEX&>().lock())) {
     std::lock_guard<MUTEX> lock(state_->mutex_);
-    return state_->buffer_ ? state_->buffer_->size() : 0;
+    return state_->buffer_.size();
   }
 
   size_t capacity() const noexcept {
