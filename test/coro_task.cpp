@@ -556,7 +556,7 @@ struct observed_shutdown_executor : BASE {
   std::atomic<bool> dispatch_finished{false};
   std::atomic<bool> release_dispatch{false};
 
-  void dispatch(std::function<void()> fn) override {
+  void dispatch(task_fn fn) override {
     dispatch_started.store(true, std::memory_order_release);
     BASE::dispatch(std::move(fn));
     // Hold a producer inside dispatch after the stop callback can run.
@@ -971,7 +971,7 @@ struct forwarding_executor : executor {
 
   explicit forwarding_executor(executor& target) : target_(target) {}
 
-  void dispatch(std::function<void()> fn) override {
+  void dispatch(task_fn fn) override {
     ++dispatch_depth_;
     // Distinct executor objects may dispatch inline on the same event loop.
     ASSERT(dispatch_depth_ <= 8);
@@ -979,11 +979,11 @@ struct forwarding_executor : executor {
     --dispatch_depth_;
   }
 
-  void post(std::function<void()> fn) override {
+  void post(task_fn fn) override {
     target_.post(std::move(fn));
   }
 
-  void post_delayed_ns(std::function<void()> fn, uint64_t delay_ns) override {
+  void post_delayed_ns(task_fn fn, uint64_t delay_ns) override {
     target_.post_delayed_ns(std::move(fn), delay_ns);
   }
 };
@@ -1350,7 +1350,49 @@ void test_loop_waits_when_empty(bool timed) {
   worker.join();
 }
 
+void test_task_fn_zero_alloc_and_move_only() {
+  static_assert(sizeof(task_fn) == 2 * sizeof(void*));
+  static_assert(!std::is_copy_constructible_v<task_fn>);
+  static_assert(std::is_nothrow_move_constructible_v<task_fn>);
+  static_assert(std::is_nothrow_move_assignable_v<task_fn>);
+
+  executor_poll exec;
+
+  // Move-only callables work natively across post, dispatch, and post_delayed_ns.
+  int moved_sum = 0;
+  auto p1 = std::make_unique<int>(10);
+  auto p2 = std::make_unique<int>(20);
+  auto p3 = std::make_unique<int>(30);
+  exec.post([p = std::move(p1), &moved_sum] {
+    moved_sum += *p;
+  });
+  exec.post_delayed_ns(
+      [p = std::move(p2), &moved_sum] {
+        moved_sum += *p;
+      },
+      0);
+  exec.dispatch([p = std::move(p3), &moved_sum] {
+    moved_sum += *p;
+  });
+  while (exec.poll_one() > 0) {
+  }
+  ASSERT(moved_sum == 60);
+
+  // Coroutine handles are stored directly in task_fn with zero RTTI and zero heap allocation.
+  bool resumed = false;
+  auto probe = [](bool& flag) -> async<void> {
+    flag = true;
+    co_return;
+  }(resumed);
+  task_fn handle_task{probe.current_coro_handle_};
+  ASSERT(handle_task.is_coroutine());
+  exec.post(std::move(handle_task));
+  ASSERT(exec.poll_one() == 1);
+  ASSERT(resumed);
+}
+
 int main() {
+  test_task_fn_zero_alloc_and_move_only();
   test_loop_waits_when_empty(false);
   test_loop_waits_when_empty(true);
   test_loop_keeps_fixed_thread();

@@ -42,17 +42,15 @@ class executor_poll : public executor_base {
     ensure_running_thread_token();
 
     while (auto task = get_next_task()) {
-      if (task.callable()) {
-        task();
-        return 1;
-      }
+      task();
+      return 1;
     }
     return 0;
   }
 
   // After the first poll_one(), dispatch inline on that fixed thread, including between polls and after stop().
   // Other callers use post(), which rejects submissions after stop().
-  void dispatch(std::function<void()> fn) override {
+  void dispatch(task_fn fn) override {
     if (!fn) {
       return;
     }

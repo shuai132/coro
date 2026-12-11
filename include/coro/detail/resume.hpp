@@ -21,7 +21,7 @@ struct resume_task {
 
 inline void resume_via(executor* exec, std::coroutine_handle<> handle) {
   if (exec) {
-    exec->dispatch(resume_task{handle});
+    exec->dispatch(handle);
   } else {
     resume_handle(handle);
   }
@@ -29,7 +29,7 @@ inline void resume_via(executor* exec, std::coroutine_handle<> handle) {
 
 inline void post_resume_via(executor* exec, std::coroutine_handle<> handle) {
   if (exec) {
-    exec->post(resume_task{handle});
+    exec->post(handle);
   } else {
     resume_handle(handle);
   }

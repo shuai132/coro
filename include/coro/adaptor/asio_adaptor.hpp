@@ -49,7 +49,10 @@ class asio_executor : public executor {
 
   explicit asio_executor(asio::any_io_executor exec) : asio_exec_(std::move(exec)) {}
 
-  void dispatch(std::function<void()> fn) override {
+  void dispatch(task_fn fn) override {
+    if (!fn) {
+      return;
+    }
     // Preserve executor properties: only unwrap the exact default io_context executor type.
     if (auto* concrete = asio_exec_.target<asio::io_context::executor_type>()) {
       if (concrete->running_in_this_thread()) {
@@ -63,7 +66,10 @@ class asio_executor : public executor {
     }
   }
 
-  void post(std::function<void()> fn) override {
+  void post(task_fn fn) override {
+    if (!fn) {
+      return;
+    }
     if (auto* concrete = asio_exec_.target<asio::io_context::executor_type>()) {
       asio::post(*concrete, std::move(fn));
     } else {
@@ -71,7 +77,10 @@ class asio_executor : public executor {
     }
   }
 
-  void post_delayed_ns(std::function<void()> fn, uint64_t delay_ns) override {
+  void post_delayed_ns(task_fn fn, uint64_t delay_ns) override {
+    if (!fn) {
+      return;
+    }
     auto timer = std::make_shared<asio::steady_timer>(asio_exec_);
     auto* raw_timer = timer.get();
     raw_timer->expires_at(detail::delayed_deadline(delay_ns));

@@ -129,7 +129,7 @@ __declspec(noinline)
 #ifndef CORO_DISABLE_EXCEPTION
   try {
 #endif
-    exec->post(resume_task{child});
+    exec->post(child);
 #ifndef CORO_DISABLE_EXCEPTION
   } catch (...) {
     // A rejected start keeps the child owned by its awaitable, with no suspended parent to resume.
@@ -459,14 +459,13 @@ struct awaitable {
 
   void detach(auto& executor) {
     auto* exec_to_use = current_coro_handle_.promise().executor_ ? current_coro_handle_.promise().executor_ : &executor;
-    auto owner = std::make_shared<awaitable<T>>(std::move(*this));
-    owner->current_coro_handle_.promise().executor_ = exec_to_use;
-    exec_to_use->dispatch([coro = std::move(owner)]() mutable {
-      auto handle = std::exchange(coro->current_coro_handle_, {});
+    current_coro_handle_.promise().executor_ = exec_to_use;
+    exec_to_use->dispatch([coro = std::move(*this)]() mutable {
+      auto handle = std::exchange(coro.current_coro_handle_, {});
       if (!handle) {
         return;
       }
-      CORO_DEBUG_LIFECYCLE("awaitable: resume begin: %p, h: %p", coro.get(), handle.address());
+      CORO_DEBUG_LIFECYCLE("awaitable: resume begin: %p, h: %p", &coro, handle.address());
       handle.promise().detached_ = true;
 #if defined(CORO_DEBUG_ASYNC_STACK) && !defined(CORO_DISABLE_EXCEPTION)
       handle.promise().awaitable_ = nullptr;
@@ -476,7 +475,7 @@ struct awaitable {
       } else {
         handle.resume();
       }
-      CORO_DEBUG_LIFECYCLE("awaitable: resume end: %p, h: %p", coro.get(), handle.address());
+      CORO_DEBUG_LIFECYCLE("awaitable: resume end: %p, h: %p", &coro, handle.address());
     });
   }
 

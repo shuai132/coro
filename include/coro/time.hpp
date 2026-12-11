@@ -115,7 +115,7 @@ struct sleep_awaiter {
   void await_suspend(std::coroutine_handle<Promise> handle) const {
     auto* exec = handle.promise().executor_;
     assert(exec && "executor must be set before using sleep");
-    exec->post_delayed_ns(detail::resume_task{handle}, delay_ns_);
+    exec->post_delayed_ns(handle, delay_ns_);
   }
 
   void await_resume() const noexcept {}

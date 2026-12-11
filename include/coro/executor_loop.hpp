@@ -38,7 +38,7 @@ class executor_loop : public executor_poll {
   void run_loop() {
     ensure_running_thread_token();
     for (;;) {
-      queued_task task;
+      task_fn task;
       {
         std::unique_lock<std::mutex> lock(queue_mutex_);
         for (;;) {
@@ -65,9 +65,7 @@ class executor_loop : public executor_poll {
           }
         }
       }
-      if (task.callable()) {
-        task();
-      }
+      task();
     }
   }
 };

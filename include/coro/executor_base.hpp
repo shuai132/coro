@@ -2,17 +2,13 @@
 
 #include <atomic>
 #include <chrono>
-#include <coroutine>
 #include <cstdint>
-#include <functional>
-#include <memory>
 #include <mutex>
 #include <queue>
 #include <utility>
+#include <vector>
 
-#include "coro/detail/callback_cache.hpp"
 #include "coro/detail/deadline.hpp"
-#include "coro/detail/resume.hpp"
 #include "executor.hpp"
 
 namespace coro {
@@ -21,44 +17,9 @@ class executor_base : public coro::executor {
  protected:
   executor_base() = default;
 
-  struct queued_task {
-    std::coroutine_handle<> handle_{};
-    detail::queued_callback callback_;
-
-    queued_task() = default;
-    explicit queued_task(std::coroutine_handle<> handle) noexcept : handle_(handle) {}
-    explicit queued_task(detail::queued_callback callback) noexcept : callback_(std::move(callback)) {}
-
-    explicit operator bool() const noexcept {
-      return handle_ || callback_;
-    }
-
-    bool callable() const noexcept {
-      return handle_ || (callback_ && *callback_);
-    }
-
-    void operator()() {
-      if (handle_) {
-        detail::resume_handle(handle_);
-      } else {
-        (*callback_)();
-      }
-    }
-  };
-
-  static queued_task make_task(std::function<void()>&& fn) {
-#if defined(__cpp_rtti) || defined(_CPPRTTI)
-    if (auto* resume = fn.target<detail::resume_task>()) {
-      return queued_task{resume->handle_};
-    }
-#endif
-    // Moving std::function can copy a small target; keep all user code outside queue locks.
-    return queued_task{detail::make_queued_callback(std::move(fn))};
-  }
-
   struct DelayedTask {
     std::chrono::steady_clock::time_point execute_at;
-    queued_task task;
+    task_fn task;
   };
 
   struct DelayedTaskCompare {
@@ -69,7 +30,7 @@ class executor_base : public coro::executor {
 
  protected:
   std::mutex queue_mutex_;
-  std::queue<queued_task> task_queue_;
+  std::queue<task_fn> task_queue_;
   std::priority_queue<DelayedTask, std::vector<DelayedTask>, DelayedTaskCompare> delayed_task_queue_;
   std::atomic<bool> stop_{false};
   bool prefer_delayed_{true};  // Protected by queue_mutex_.
@@ -78,7 +39,7 @@ class executor_base : public coro::executor {
   // Notify before releasing queue_mutex_, so consuming the task also observes notification completion.
   virtual void notify_waiters([[maybe_unused]] bool stopping) {}
 
-  queued_task get_next_task() {
+  task_fn get_next_task() {
     std::lock_guard<std::mutex> lock(queue_mutex_);
     if (stop_.load(std::memory_order_acquire)) {
       return {};
@@ -87,7 +48,7 @@ class executor_base : public coro::executor {
   }
 
   // Alternate ready queues so neither can starve the other by replenishing itself.
-  queued_task get_next_task_locked() {
+  task_fn get_next_task_locked() {
     if (!delayed_task_queue_.empty() && (prefer_delayed_ || task_queue_.empty()) &&
         delayed_task_queue_.top().execute_at <= std::chrono::steady_clock::now()) {
       auto task = std::move(const_cast<DelayedTask&>(delayed_task_queue_.top()).task);
@@ -123,26 +84,25 @@ class executor_base : public coro::executor {
 
   // Submissions after stop(), including coroutine resumptions, are discarded on every thread.
   // Rejected callbacks are released without invocation.
-  void post(std::function<void()> fn) override {
-    if (stop_.load(std::memory_order_acquire)) {
+  void post(task_fn fn) override {
+    if (!fn || stop_.load(std::memory_order_acquire)) {
       return;
     }
-    auto task = make_task(std::move(fn));
     std::lock_guard<std::mutex> lock(queue_mutex_);
     if (stop_.load(std::memory_order_acquire)) {
       return;
     }
-    task_queue_.emplace(std::move(task));
+    task_queue_.emplace(std::move(fn));
     notify_waiters(false);
   }
 
   // Like post(), reject new timers after stop(); accepted timers keep their original deadlines.
-  void post_delayed_ns(std::function<void()> fn, const uint64_t delay_ns) override {
-    if (stop_.load(std::memory_order_acquire)) {
+  void post_delayed_ns(task_fn fn, const uint64_t delay_ns) override {
+    if (!fn || stop_.load(std::memory_order_acquire)) {
       return;
     }
-    // The heap rearranges ownership pointers, leaving callback objects stationary.
-    DelayedTask task{{}, make_task(std::move(fn))};
+    // Keep DelayedTask outside the lock scope so any failed push destroys user captures unlocked.
+    DelayedTask task{{}, std::move(fn)};
     std::lock_guard<std::mutex> lock(queue_mutex_);
     if (stop_.load(std::memory_order_acquire)) {
       return;

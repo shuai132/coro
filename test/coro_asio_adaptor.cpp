@@ -831,7 +831,7 @@ struct retaining_post_executor : asio_executor {
   retaining_post_executor(asio::io_context& context, asio_result_lifetime_state& value_state, bool fail)
       : asio_executor(context), state(value_state), fail_extraction(fail) {}
 
-  void post(std::function<void()> fn) override {
+  void post(task_fn fn) override {
     state.fail_move.store(fail_extraction);
     asio_executor::post(std::move(fn));
     // Keep the completion callback alive while another worker resumes the parent.

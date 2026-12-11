@@ -192,7 +192,7 @@ struct nested_when_executor : executor_poll {
   int dispatch_depth = 0;
   int max_dispatch_depth = 0;
 
-  void dispatch(std::function<void()> task) override {
+  void dispatch(task_fn task) override {
     ++dispatch_depth;
     if (dispatch_depth > max_dispatch_depth) {
       max_dispatch_depth = dispatch_depth;
@@ -284,7 +284,7 @@ void test_nested_when() {
 struct rejected_when_executor : executor_poll {
   bool reject_next_post = false;
 
-  void post(std::function<void()> task) override {
+  void post(task_fn task) override {
     if (std::exchange(reject_next_post, false)) {
       throw std::bad_alloc();
     }
@@ -327,7 +327,7 @@ struct partial_reject_when_executor : executor_poll {
   int reject_dispatch_at = 0;
   int dispatch_calls = 0;
 
-  void dispatch(std::function<void()> task) override {
+  void dispatch(task_fn task) override {
     if (++dispatch_calls == reject_dispatch_at) {
       throw std::bad_alloc();
     }

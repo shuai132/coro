@@ -317,7 +317,7 @@ struct channel_chain_executor : executor_poll {
   int depth = 0;
   int max_depth = 0;
 
-  void dispatch(std::function<void()> task) override {
+  void dispatch(task_fn task) override {
     ++depth;
     if (depth > max_depth) {
       max_depth = depth;

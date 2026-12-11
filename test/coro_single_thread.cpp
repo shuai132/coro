@@ -30,9 +30,8 @@ static_assert(std::is_same_v<detail::when_flag, detail::atomic_st<bool>>);
 
 // A callback copy may be destroyed on the posting thread after the worker consumes it.
 struct copying_executor : executor_loop {
-  void dispatch(std::function<void()> fn) override {
-    auto copy = fn;
-    executor_loop::dispatch(std::move(copy));
+  void dispatch(task_fn fn) override {
+    executor_loop::dispatch(std::move(fn));
   }
 };
 

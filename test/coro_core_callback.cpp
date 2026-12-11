@@ -142,7 +142,7 @@ void test_callback_completion_during_handoff() {
 struct recording_timer_executor : executor_poll {
   uint64_t last_delay = 0;
 
-  void post_delayed_ns(std::function<void()> callback, uint64_t delay_ns) override {
+  void post_delayed_ns(task_fn callback, uint64_t delay_ns) override {
     last_delay = delay_ns;
     post(std::move(callback));
   }
@@ -320,7 +320,7 @@ struct concurrent_completion_executor : executor {
 
   explicit concurrent_completion_executor(detached_completion_state& completion) : state(completion) {}
 
-  void dispatch(std::function<void()> function) override {
+  void dispatch(task_fn function) override {
     function();
     state.release.store(true, std::memory_order_release);
     while (!state.finished.load(std::memory_order_relaxed)) {
@@ -328,11 +328,11 @@ struct concurrent_completion_executor : executor {
     }
   }
 
-  void post(std::function<void()>) override {
+  void post(task_fn) override {
     ASSERT(false);
   }
 
-  void post_delayed_ns(std::function<void()>, uint64_t) override {
+  void post_delayed_ns(task_fn, uint64_t) override {
     ASSERT(false);
   }
 };

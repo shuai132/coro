@@ -117,10 +117,10 @@ struct frame_parameter {
 };
 
 struct retaining_start_executor : executor_poll {
-  std::function<void()> pending_;
+  task_fn pending_;
 
-  void dispatch(std::function<void()> callback) override {
-    pending_ = callback;
+  void dispatch(task_fn callback) override {
+    pending_ = std::move(callback);
   }
 };
 
@@ -141,15 +141,13 @@ void test_detach_queued_start_ownership() {
     ASSERT(selected.pending_ && !fallback.pending_);
     ASSERT(live == 1);
     ASSERT(!completed);
-    auto duplicate = selected.pending_;
     if (!discard) {
       selected.pending_();
-      // The completed frame is destroyed immediately even while a callback copy still exists.
+      // The completed frame is destroyed immediately even while the callback object still exists.
       ASSERT(live == 0);
-      duplicate();
+      selected.pending_();
     }
     selected.pending_ = nullptr;
-    duplicate = nullptr;
     ASSERT(completed == !discard);
     ASSERT(live == 0);
     check_coro_leak();
@@ -403,10 +401,10 @@ void test_combined_result_cleanup() {
 
 #ifndef CORO_DISABLE_EXCEPTION
 struct rejecting_executor : executor_poll {
-  void dispatch(std::function<void()>) override {
+  void dispatch(task_fn) override {
     throw std::bad_alloc();
   }
-  void post(std::function<void()>) override {
+  void post(task_fn) override {
     throw std::bad_alloc();
   }
 };
@@ -482,7 +480,7 @@ struct releasing_rejecting_executor : rejecting_executor {
 
   explicit releasing_rejecting_executor(event& gate) : gate_(gate) {}
 
-  void dispatch(std::function<void()> task) override {
+  void dispatch(task_fn task) override {
     gate_.set();
     rejecting_executor::dispatch(std::move(task));
   }
@@ -680,7 +678,6 @@ void test_frame_thread_transfer_and_teardown() {
   std::thread teardown([] {
     struct late_task {
       ~late_task() {
-        ASSERT(!detail::cached_callbacks.available_);
         executor_poll exec;
         bool called = false;
         exec.post([&called] {

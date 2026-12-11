@@ -128,10 +128,10 @@ class concrete_coro_asio_executor final : public coro::asio_executor {
  public:
   explicit concrete_coro_asio_executor(asio::io_context& context) : coro::asio_executor(context), context_(context) {}
 
-  void dispatch(std::function<void()> fn) override {
+  void dispatch(coro::task_fn fn) override {
     asio::dispatch(context_, std::move(fn));
   }
-  void post(std::function<void()> fn) override {
+  void post(coro::task_fn fn) override {
     asio::post(context_, std::move(fn));
   }
 

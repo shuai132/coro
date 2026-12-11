@@ -14,7 +14,7 @@ namespace retained_child_test {
 struct submission_executor : coro::executor_poll {
   bool reject_ = false;
 
-  void post(std::function<void()> fn) override {
+  void post(coro::task_fn fn) override {
 #ifndef CORO_DISABLE_EXCEPTION
     if (reject_) {
       throw std::bad_alloc();
