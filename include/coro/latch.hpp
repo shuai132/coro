@@ -61,7 +61,7 @@ struct latch_t {
 
   // Wait for the counter to reach zero
   // Usage: co_await latch.wait();
-  auto wait() noexcept {
+  auto wait() const noexcept {
     return wg_.wait();
   }
 

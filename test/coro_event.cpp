@@ -14,6 +14,8 @@ using namespace coro;
 void test_event_lock_failure() {
   static_assert(noexcept(std::declval<event_st&>().clear()));
   static_assert(noexcept(std::declval<const event_st&>().is_set()));
+  static_assert(noexcept(std::declval<const event_mt&>().wait().await_ready()));
+  static_assert(noexcept(std::declval<const event_st&>().wait().await_ready()));
   static_assert(!noexcept(std::declval<event_mt&>().clear()));
   static_assert(!noexcept(std::declval<const event_mt&>().is_set()));
 #ifndef CORO_DISABLE_EXCEPTION
@@ -40,6 +42,7 @@ async<void> wait_for_event_waiters(const int& completed, int expected) {
 
 async<void> event_registration_lifetime(registration_lifetime_state& state) {
   event_t<registration_lifetime_mutex> event;
+  state.trigger_unlock = 1;
   state.release = [&] {
     event.set();
   };

@@ -1,10 +1,13 @@
 #pragma once
 
+#include <atomic>
 #include <cassert>
 #include <coroutine>
 #include <mutex>
+#include <type_traits>
 
 #include "coro/coro.hpp"
+#include "coro/detail/atomic_st.hpp"
 #include "coro/detail/resume.hpp"
 #include "coro/detail/thread_support.hpp"
 #include "coro/detail/waiter_registration.hpp"
@@ -43,9 +46,8 @@ struct event_t {
     event_t* event_;
     waiter_node node_{};
 
-    bool await_ready() {
-      std::lock_guard<MUTEX> lock(event_->mutex_);
-      return event_->set_;
+    bool await_ready() const noexcept {
+      return event_->set_.load(std::memory_order_acquire);
     }
 
     template <typename Promise>
@@ -57,7 +59,7 @@ struct event_t {
 
       {
         std::lock_guard<MUTEX> lock(event_->mutex_);
-        if (event_->set_) {
+        if (event_->set_.load(std::memory_order_relaxed)) {
           return false;
         }
 
@@ -99,11 +101,11 @@ struct event_t {
 
     {
       std::lock_guard<MUTEX> lock(mutex_);
-      if (set_) {
+      if (set_.load(std::memory_order_relaxed)) {
         return;
       }
 
-      set_ = true;
+      set_.store(true, std::memory_order_release);
       nodes_to_resume = head_;
       head_ = nullptr;
       tail_ = nullptr;
@@ -117,7 +119,7 @@ struct event_t {
   // Usage: evt.clear();
   void clear() noexcept(noexcept(std::declval<MUTEX&>().lock())) {
     std::lock_guard<MUTEX> lock(mutex_);
-    set_ = false;
+    set_.store(false, std::memory_order_release);
   }
 
   // Wait for the event to be set
@@ -137,7 +139,7 @@ struct event_t {
   // Returns true if the event is set
   bool is_set() const noexcept(noexcept(std::declval<MUTEX&>().lock())) {
     std::lock_guard<MUTEX> lock(mutex_);
-    return set_;
+    return set_.load(std::memory_order_relaxed);
   }
 
  private:
@@ -156,7 +158,7 @@ struct event_t {
   }
 
   mutable MUTEX mutex_;
-  bool set_{false};
+  std::conditional_t<std::is_same_v<MUTEX, dummy_mutex>, detail::atomic_st<bool>, std::atomic<bool>> set_{false};
   waiter_node* head_{nullptr};
   waiter_node* tail_{nullptr};
 };

@@ -42,8 +42,9 @@ async<void> latch_basic_test() {
   ASSERT(ltc.get_count() == 0);
 
   // Wait should not block since count is already 0
-  co_await ltc.wait();
-  co_await ltc;  // Test direct co_await
+  const coro::latch& const_ltc = ltc;
+  co_await const_ltc.wait();
+  co_await const_ltc;  // Test direct co_await on const latch
 
   LOG("Basic test: OK");
   co_return;

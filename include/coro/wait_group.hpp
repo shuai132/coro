@@ -142,14 +142,14 @@ struct wait_group_t {
 
   // Wait for the counter to reach zero
   // Usage: co_await wg.wait();
-  auto wait() noexcept {
-    return wait_awaitable{this};
+  auto wait() const noexcept {
+    return wait_awaitable{const_cast<wait_group_t*>(this)};
   }
 
   // Support direct co_await on wait_group object
   // Usage: co_await wg;
-  auto operator co_await() noexcept {
-    return wait_awaitable{this};
+  auto operator co_await() const noexcept {
+    return wait_awaitable{const_cast<wait_group_t*>(this)};
   }
 
   // Get current counter value (for debugging/testing)

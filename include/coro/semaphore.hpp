@@ -60,10 +60,9 @@ struct counting_semaphore_t {
   // Suspends if not enough permits are available
   struct acquire_awaitable {
     counting_semaphore_t* sem_;
-    int desired_;
     waiter_node node_{};
 
-    explicit acquire_awaitable(counting_semaphore_t* sem, int n = 1) noexcept : sem_(sem), desired_(n) {
+    explicit acquire_awaitable(counting_semaphore_t* sem, int n = 1) noexcept : sem_(sem) {
       assert(n > 0);
       assert(n <= sem_->max_value_);
       node_.desired = n;
@@ -71,8 +70,8 @@ struct counting_semaphore_t {
 
     bool await_ready() noexcept(noexcept(std::declval<MUTEX&>().lock())) {
       std::lock_guard<MUTEX> lock(sem_->mutex_);
-      if (sem_->head_ == nullptr && sem_->counter_ >= desired_) {
-        sem_->counter_ -= desired_;
+      if (sem_->head_ == nullptr && sem_->counter_ >= node_.desired) {
+        sem_->counter_ -= node_.desired;
         return true;  // Don't suspend
       }
       return false;  // Need to suspend
@@ -89,8 +88,8 @@ struct counting_semaphore_t {
         std::lock_guard<MUTEX> lock(sem_->mutex_);
 
         // Double check after acquiring lock
-        if (sem_->head_ == nullptr && sem_->counter_ >= desired_) {
-          sem_->counter_ -= desired_;
+        if (sem_->head_ == nullptr && sem_->counter_ >= node_.desired) {
+          sem_->counter_ -= node_.desired;
           return false;  // Don't suspend
         }
 
