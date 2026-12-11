@@ -11,6 +11,7 @@
 #include <type_traits>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include "coro/coro.hpp"
 #include "coro/detail/atomic.hpp"
@@ -34,6 +35,15 @@ using when_counter = atomic<size_t>;
 using when_flag = atomic<bool>;
 
 // Helper to extract awaitable result type
+template <typename T>
+struct is_awaitable : std::false_type {};
+
+template <typename T>
+struct is_awaitable<awaitable<T>> : std::true_type {};
+
+template <typename T>
+inline constexpr bool is_awaitable_v = is_awaitable<T>::value;
+
 template <typename T>
 struct awaitable_traits;
 
@@ -347,9 +357,207 @@ awaitable<when_all_result_type_t<awaitable_result_t<Awaitables>...>> when_all_im
 
 // when_all: waits for all awaitables to complete and returns tuple of results
 template <typename... Awaitables>
+  requires(detail::is_awaitable_v<std::decay_t<Awaitables>> && ...)
 auto when_all(Awaitables&&... awaitables) {
   return detail::when_all_impl<std::decay_t<Awaitables>...>(std::index_sequence_for<std::decay_t<Awaitables>...>{},
                                                             std::forward<Awaitables>(awaitables)...);
+}
+
+namespace detail {
+
+template <typename T>
+struct when_all_vector_state {
+  using storage_type = std::conditional_t<std::is_void_v<T>, void_placeholder, std::vector<std::optional<T>>>;
+
+  explicit when_all_vector_state(size_t count) : total_count(count) {
+    if constexpr (!std::is_void_v<T>) {
+      results.resize(count);
+    }
+  }
+
+  storage_type results{};
+  size_t completed_count{0};
+  size_t total_count{0};
+  std::coroutine_handle<> parent_handle{};
+  executor* parent_exec = nullptr;
+#ifdef CORO_DEBUG_ASYNC_STACK
+  uint64_t debug_parent_id_ = 0;
+#endif
+  when_mutex mtx;
+#ifndef CORO_DISABLE_EXCEPTION
+  std::exception_ptr exception;
+#endif
+  bool completed = false;
+
+  void finish_one(std::coroutine_handle<>& h, executor*& exec) {
+    if (++completed_count == total_count) {
+      completed = true;
+      h = parent_handle;
+      exec = parent_exec;
+      parent_handle = {};
+    }
+  }
+
+  template <typename U = T>
+    requires(!std::is_void_v<U>)
+  void set_value(size_t index, U&& val) {
+    results[index].emplace(std::forward<U>(val));
+    std::coroutine_handle<> h{};
+    executor* exec = nullptr;
+    {
+      std::lock_guard<when_mutex> lock(mtx);
+      finish_one(h, exec);
+    }
+    if (h) {
+      resume_via(exec, h);
+    }
+  }
+
+  void set_void() {
+    std::coroutine_handle<> h{};
+    executor* exec = nullptr;
+    {
+      std::lock_guard<when_mutex> lock(mtx);
+      finish_one(h, exec);
+    }
+    if (h) {
+      resume_via(exec, h);
+    }
+  }
+
+#ifndef CORO_DISABLE_EXCEPTION
+  void set_exception(std::exception_ptr ex) {
+    std::coroutine_handle<> h{};
+    executor* exec = nullptr;
+    {
+      std::lock_guard<when_mutex> lock(mtx);
+      if (!exception) {
+        exception = std::move(ex);
+      }
+      finish_one(h, exec);
+    }
+    if (h) {
+      resume_via(exec, h);
+    }
+  }
+#endif
+};
+
+template <typename T>
+awaitable<void> when_all_vector_task(size_t index, awaitable<T> task, shared_ptr<when_all_vector_state<T>> state) {
+#ifndef CORO_DISABLE_EXCEPTION
+  std::exception_ptr failure;
+  try {
+#endif
+    if constexpr (std::is_void_v<T>) {
+      co_await std::move(task);
+      state->set_void();
+    } else {
+      auto result = co_await std::move(task);
+      state->set_value(index, std::move(result));
+    }
+#ifndef CORO_DISABLE_EXCEPTION
+  } catch (...) {
+    failure = std::current_exception();
+  }
+  if (failure) {
+    state->set_exception(std::move(failure));
+  }
+#endif
+}
+
+template <typename T>
+struct when_all_vector_awaiter {
+  using return_type = std::conditional_t<std::is_void_v<T>, void, std::vector<T>>;
+
+  shared_ptr<when_all_vector_state<T>> state;
+
+  bool await_ready() const noexcept {
+    std::lock_guard<when_mutex> lock(state->mtx);
+    return state->completed;
+  }
+
+  template <typename Promise>
+  bool await_suspend(std::coroutine_handle<Promise> h) noexcept {
+    std::lock_guard<when_mutex> lock(state->mtx);
+    if (state->completed) {
+      return false;
+    }
+    state->parent_handle = h;
+    return true;
+  }
+
+  return_type await_resume() {
+#ifndef CORO_DISABLE_EXCEPTION
+    if (state->exception) {
+      auto error = std::exchange(state->exception, {});
+      std::rethrow_exception(error);
+    }
+#endif
+    if constexpr (!std::is_void_v<T>) {
+      std::vector<T> out;
+      out.reserve(state->results.size());
+      for (auto& slot : state->results) {
+        out.push_back(std::move(*slot));
+      }
+      return out;
+    }
+  }
+};
+
+template <typename T>
+awaitable<std::conditional_t<std::is_void_v<T>, void, std::vector<T>>> when_all_vector_impl(std::vector<awaitable<T>> awaitables) {
+  if (awaitables.empty()) {
+    if constexpr (std::is_void_v<T>) {
+      co_return;
+    } else {
+      co_return std::vector<T>{};
+    }
+  }
+
+  auto state = make_shared<when_all_vector_state<T>>(awaitables.size());
+  co_await when_all_init_state_awaiter<when_all_vector_state<T>>{state.get()};
+
+#ifndef CORO_DISABLE_EXCEPTION
+  size_t launched_count = 0;
+  std::exception_ptr launch_failure;
+  try {
+#endif
+    for (size_t i = 0; i < awaitables.size(); ++i) {
+      auto& aw = awaitables[i];
+      auto* exec = aw.get_executor() ? aw.get_executor() : state->parent_exec;
+      assert(exec && "when_all requires an executor unless every child awaitable is already bound to one");
+      auto task = when_all_vector_task<T>(i, std::move(aw), state);
+#ifdef CORO_DEBUG_ASYNC_STACK
+      task.current_coro_handle_.promise().debug_node_.set_parent(state->debug_parent_id_);
+#endif
+      task.bind_executor(*exec).detach(*exec);
+#ifndef CORO_DISABLE_EXCEPTION
+      ++launched_count;
+#endif
+    }
+#ifndef CORO_DISABLE_EXCEPTION
+  } catch (...) {
+    launch_failure = std::current_exception();
+  }
+  if (launch_failure) {
+    {
+      std::lock_guard<when_mutex> lock(state->mtx);
+      state->total_count = launched_count + 1;
+    }
+    state->set_exception(std::exchange(launch_failure, {}));
+  }
+#endif
+
+  co_return co_await when_all_vector_awaiter<T>{std::move(state)};
+}
+
+}  // namespace detail
+
+// when_all: waits for a dynamic list of awaitables and returns std::vector<T> (or void).
+template <typename T>
+auto when_all(std::vector<awaitable<T>> awaitables) {
+  return detail::when_all_vector_impl<T>(std::move(awaitables));
 }
 
 // ============================================================================
@@ -686,10 +894,191 @@ awaitable<when_any_result<awaitable_result_t<Awaitables>...>> when_any_impl(std:
 
 // when_any: returns as soon as any awaitable completes
 template <typename... Awaitables>
+  requires(detail::is_awaitable_v<std::decay_t<Awaitables>> && ...)
 auto when_any(Awaitables&&... awaitables) {
   static_assert(sizeof...(Awaitables) > 0, "when_any requires at least one awaitable");
   return detail::when_any_impl<std::decay_t<Awaitables>...>(std::index_sequence_for<std::decay_t<Awaitables>...>{},
                                                             std::forward<Awaitables>(awaitables)...);
+}
+
+namespace detail {
+
+template <typename T>
+struct when_any_vector_state {
+  using storage_type = std::conditional_t<std::is_void_v<T>, void_placeholder, std::optional<T>>;
+
+  size_t winning_index = 0;
+  storage_type result{};
+  when_flag completed{false};
+  std::coroutine_handle<> parent_handle{};
+  executor* parent_exec = nullptr;
+#ifdef CORO_DEBUG_ASYNC_STACK
+  uint64_t debug_parent_id_ = 0;
+#endif
+  when_mutex mtx;
+#ifndef CORO_DISABLE_EXCEPTION
+  std::exception_ptr exception;
+#endif
+
+  void take_parent_locked(std::coroutine_handle<>& h, executor*& exec) noexcept {
+    h = parent_handle;
+    exec = parent_exec;
+    parent_handle = {};
+  }
+
+  template <typename U = T>
+    requires(!std::is_void_v<U>)
+  void set_value(size_t index, U&& val) {
+    std::coroutine_handle<> h{};
+    executor* exec = nullptr;
+    {
+      std::lock_guard<when_mutex> lock(mtx);
+      if (completed.load(std::memory_order_relaxed)) {
+        return;
+      }
+      winning_index = index;
+      result.emplace(std::forward<U>(val));
+      completed.store(true, std::memory_order_release);
+      take_parent_locked(h, exec);
+    }
+    if (h) {
+      resume_via(exec, h);
+    }
+  }
+
+  void set_void(size_t index) {
+    std::coroutine_handle<> h{};
+    executor* exec = nullptr;
+    {
+      std::lock_guard<when_mutex> lock(mtx);
+      if (completed.load(std::memory_order_relaxed)) {
+        return;
+      }
+      winning_index = index;
+      completed.store(true, std::memory_order_release);
+      take_parent_locked(h, exec);
+    }
+    if (h) {
+      resume_via(exec, h);
+    }
+  }
+
+#ifndef CORO_DISABLE_EXCEPTION
+  void set_exception(std::exception_ptr ex) {
+    std::coroutine_handle<> h{};
+    executor* exec = nullptr;
+    {
+      std::lock_guard<when_mutex> lock(mtx);
+      if (completed.load(std::memory_order_relaxed)) {
+        return;
+      }
+      exception = std::move(ex);
+      completed.store(true, std::memory_order_release);
+      take_parent_locked(h, exec);
+    }
+    if (h) {
+      resume_via(exec, h);
+    }
+  }
+#endif
+};
+
+template <typename T>
+awaitable<void> when_any_vector_task(size_t index, awaitable<T> task, shared_ptr<when_any_vector_state<T>> state) {
+#ifndef CORO_DISABLE_EXCEPTION
+  std::exception_ptr failure;
+  try {
+#endif
+    if constexpr (std::is_void_v<T>) {
+      co_await std::move(task);
+      state->set_void(index);
+    } else {
+      auto result = co_await std::move(task);
+      state->set_value(index, std::move(result));
+    }
+#ifndef CORO_DISABLE_EXCEPTION
+  } catch (...) {
+    failure = std::current_exception();
+  }
+  if (failure) {
+    state->set_exception(std::move(failure));
+  }
+#endif
+}
+
+template <typename T>
+struct when_any_vector_awaiter {
+  using return_type = std::conditional_t<std::is_void_v<T>, size_t, std::pair<size_t, T>>;
+
+  shared_ptr<when_any_vector_state<T>> state;
+
+  bool await_ready() const noexcept {
+    return state->completed.load(std::memory_order_acquire);
+  }
+
+  template <typename Promise>
+  bool await_suspend(std::coroutine_handle<Promise> h) noexcept {
+    std::lock_guard<when_mutex> lock(state->mtx);
+    if (state->completed.load(std::memory_order_relaxed)) {
+      return false;
+    }
+    state->parent_handle = h;
+    return true;
+  }
+
+  return_type await_resume() {
+#ifndef CORO_DISABLE_EXCEPTION
+    if (state->exception) {
+      auto error = std::exchange(state->exception, {});
+      std::rethrow_exception(error);
+    }
+#endif
+    if constexpr (std::is_void_v<T>) {
+      return state->winning_index;
+    } else {
+      return {state->winning_index, std::move(*state->result)};
+    }
+  }
+};
+
+template <typename T>
+awaitable<std::conditional_t<std::is_void_v<T>, size_t, std::pair<size_t, T>>> when_any_vector_impl(std::vector<awaitable<T>> awaitables) {
+  assert(!awaitables.empty() && "when_any requires at least one awaitable");
+  auto state = make_shared<when_any_vector_state<T>>();
+  co_await when_any_init_state_awaiter<when_any_vector_state<T>>{state.get()};
+
+#ifndef CORO_DISABLE_EXCEPTION
+  std::exception_ptr launch_failure;
+  try {
+#endif
+    for (size_t i = 0; i < awaitables.size(); ++i) {
+      auto& aw = awaitables[i];
+      auto* exec = aw.get_executor() ? aw.get_executor() : state->parent_exec;
+      assert(exec && "when_any requires an executor unless every child awaitable is already bound to one");
+      auto task = when_any_vector_task<T>(i, std::move(aw), state);
+#ifdef CORO_DEBUG_ASYNC_STACK
+      task.current_coro_handle_.promise().debug_node_.set_parent(state->debug_parent_id_);
+#endif
+      task.bind_executor(*exec).detach(*exec);
+    }
+#ifndef CORO_DISABLE_EXCEPTION
+  } catch (...) {
+    launch_failure = std::current_exception();
+  }
+  if (launch_failure) {
+    state->set_exception(std::exchange(launch_failure, {}));
+  }
+#endif
+
+  co_return co_await when_any_vector_awaiter<T>{std::move(state)};
+}
+
+}  // namespace detail
+
+// when_any: returns {winning_index, result} (or winning_index for void) as soon as any awaitable completes.
+template <typename T>
+auto when_any(std::vector<awaitable<T>> awaitables) {
+  return detail::when_any_vector_impl<T>(std::move(awaitables));
 }
 
 }  // namespace coro

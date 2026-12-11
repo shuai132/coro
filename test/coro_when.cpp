@@ -1231,6 +1231,145 @@ async<void> run_all_tests() {
 #else
   LOG("=== ALL EXCEPTION TESTS SKIPPED) ===");
 #endif
+
+  // Vector / dynamic-size when_all & when_any tests
+  {
+    std::vector<async<int>> empty_ints;
+    auto empty_res = co_await when_all(std::move(empty_ints));
+    ASSERT(empty_res.empty());
+
+    std::vector<async<void>> empty_voids;
+    co_await when_all(std::move(empty_voids));
+
+    std::vector<async<int>> int_tasks;
+    for (int i = 0; i < 5; ++i) {
+      int_tasks.push_back([](int idx) -> async<int> {
+        co_await sleep(std::chrono::milliseconds((5 - idx) * 5));
+        co_return idx * 10;
+      }(i));
+    }
+    auto int_results = co_await when_all(std::move(int_tasks));
+    ASSERT(int_results.size() == 5);
+    for (size_t i = 0; i < 5; ++i) {
+      ASSERT(int_results[i] == static_cast<int>(i) * 10);
+    }
+
+    // Move-only values in vector when_all
+    std::vector<async<std::unique_ptr<int>>> move_tasks;
+    for (int i = 1; i <= 3; ++i) {
+      move_tasks.push_back([](int v) -> async<std::unique_ptr<int>> {
+        co_await sleep(5ms);
+        co_return std::make_unique<int>(v);
+      }(i));
+    }
+    auto move_results = co_await when_all(std::move(move_tasks));
+    ASSERT(move_results.size() == 3);
+    ASSERT(*move_results[0] == 1 && *move_results[1] == 2 && *move_results[2] == 3);
+
+    // Vector when_all<void>
+    int void_done = 0;
+    std::vector<async<void>> void_tasks;
+    for (int i = 0; i < 4; ++i) {
+      void_tasks.push_back([](int& cnt) -> async<void> {
+        co_await sleep(5ms);
+        ++cnt;
+      }(void_done));
+    }
+    co_await when_all(std::move(void_tasks));
+    ASSERT(void_done == 4);
+
+    // Vector when_any<int>
+    std::vector<async<int>> any_ints;
+    any_ints.push_back([]() -> async<int> {
+      co_await sleep(40ms);
+      co_return 100;
+    }());
+    any_ints.push_back([]() -> async<int> {
+      co_await sleep(5ms);
+      co_return 200;
+    }());
+    any_ints.push_back([]() -> async<int> {
+      co_await sleep(40ms);
+      co_return 300;
+    }());
+    auto [winner_idx, winner_val] = co_await when_any(std::move(any_ints));
+    ASSERT(winner_idx == 1);
+    ASSERT(winner_val == 200);
+
+    // Move-only vector when_any
+    std::vector<async<std::unique_ptr<int>>> any_moves;
+    any_moves.push_back([]() -> async<std::unique_ptr<int>> {
+      co_await sleep(40ms);
+      co_return std::make_unique<int>(1);
+    }());
+    any_moves.push_back([]() -> async<std::unique_ptr<int>> {
+      co_await sleep(5ms);
+      co_return std::make_unique<int>(2);
+    }());
+    auto move_result = co_await when_any(std::move(any_moves));
+    ASSERT(move_result.first == 1);
+    ASSERT(move_result.second && *move_result.second == 2);
+
+    // Vector when_any<void>
+    std::vector<async<void>> any_voids;
+    any_voids.push_back([]() -> async<void> {
+      co_await sleep(40ms);
+    }());
+    any_voids.push_back([]() -> async<void> {
+      co_await sleep(5ms);
+    }());
+    size_t void_winner = co_await when_any(std::move(any_voids));
+    ASSERT(void_winner == 1);
+
+#ifndef CORO_DISABLE_EXCEPTION
+    // Vector when_all exception propagation
+    {
+      std::vector<async<int>> err_tasks;
+      err_tasks.push_back([]() -> async<int> {
+        co_await sleep(5ms);
+        throw std::runtime_error("vec when_all boom");
+        co_return 1;
+      }());
+      err_tasks.push_back([]() -> async<int> {
+        co_await sleep(20ms);
+        co_return 2;
+      }());
+      bool caught = false;
+      try {
+        (void)co_await when_all(std::move(err_tasks));
+      } catch (const std::runtime_error& e) {
+        ASSERT(std::string(e.what()) == "vec when_all boom");
+        caught = true;
+      }
+      ASSERT(caught);
+    }
+
+    // Vector when_any exception propagation
+    {
+      std::vector<async<int>> err_any;
+      err_any.push_back([]() -> async<int> {
+        co_await sleep(5ms);
+        throw std::runtime_error("vec when_any boom");
+        co_return 1;
+      }());
+      err_any.push_back([]() -> async<int> {
+        co_await sleep(30ms);
+        co_return 2;
+      }());
+      bool caught = false;
+      try {
+        (void)co_await when_any(std::move(err_any));
+      } catch (const std::runtime_error& e) {
+        ASSERT(std::string(e.what()) == "vec when_any boom");
+        caught = true;
+      }
+      ASSERT(caught);
+    }
+#endif
+
+    // Give losing when_any tasks time to complete cleanly before leak check.
+    co_await sleep(60ms);
+  }
 }
 
 int main() {
