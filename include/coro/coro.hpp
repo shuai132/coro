@@ -316,16 +316,17 @@ struct awaitable_promise : awaitable_promise_value<T>, debug_coro_promise {
   std::coroutine_handle<> parent_handle_{};
   executor* parent_executor_ = nullptr;
   executor* executor_ = nullptr;  // from bind_executor or inherit from caller
-  bool started_ = false;
-  bool detached_ = false;
 #if defined(CORO_DEBUG_ASYNC_STACK) && !defined(CORO_DISABLE_EXCEPTION)
   awaitable<T>* awaitable_ = nullptr;  // Only needed to roll back on initial_suspend registration failure.
 #endif
-
 #ifdef CORO_ENABLE_LOCAL_STORAGE
-  bool owns_local_storage_ = false;
   // Read-only children share the inherited map; only local writes need a new layer.
   detail::shared_ptr<detail::coro_local_map> local_storage_;
+#endif
+  bool started_ = false;
+  bool detached_ = false;
+#ifdef CORO_ENABLE_LOCAL_STORAGE
+  bool owns_local_storage_ = false;
 
   void ensure_local_storage() {
     if (!owns_local_storage_) {
