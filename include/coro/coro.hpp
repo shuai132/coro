@@ -227,7 +227,7 @@ struct final_awaitable {
       }
       return h.promise().parent_handle_;
     } else {
-      if (!h.promise().awaitable_) {
+      if (h.promise().detached_) {
         h.destroy();
       }
       return std::noop_coroutine();
@@ -315,9 +315,12 @@ struct awaitable_promise : awaitable_promise_value<T>, debug_coro_promise {
 
   std::coroutine_handle<> parent_handle_{};
   executor* parent_executor_ = nullptr;
-  executor* executor_ = nullptr;       // from bind_executor or inherit from caller
-  awaitable<T>* awaitable_ = nullptr;  // have awaitable lived or detached
+  executor* executor_ = nullptr;  // from bind_executor or inherit from caller
   bool started_ = false;
+  bool detached_ = false;
+#if defined(CORO_DEBUG_ASYNC_STACK) && !defined(CORO_DISABLE_EXCEPTION)
+  awaitable<T>* awaitable_ = nullptr;  // Only needed to roll back on initial_suspend registration failure.
+#endif
 
 #ifdef CORO_ENABLE_LOCAL_STORAGE
   bool owns_local_storage_ = false;
@@ -341,7 +344,9 @@ struct awaitable {
 
   explicit awaitable(std::coroutine_handle<promise_type> h) noexcept : current_coro_handle_(h) {
     CORO_DEBUG_LIFECYCLE("awaitable: new: %p, h: %p", this, h.address());
+#if defined(CORO_DEBUG_ASYNC_STACK) && !defined(CORO_DISABLE_EXCEPTION)
     h.promise().awaitable_ = this;
+#endif
   }
   ~awaitable() {
     CORO_DEBUG_LIFECYCLE("awaitable: free: %p, h: %p, done: %s", this, current_coro_handle_ ? current_coro_handle_.address() : nullptr,
@@ -350,7 +355,10 @@ struct awaitable {
       if (current_coro_handle_.done() || !current_coro_handle_.promise().started_) {
         current_coro_handle_.destroy();
       } else {
+        current_coro_handle_.promise().detached_ = true;
+#if defined(CORO_DEBUG_ASYNC_STACK) && !defined(CORO_DISABLE_EXCEPTION)
         current_coro_handle_.promise().awaitable_ = nullptr;
+#endif
       }
     }
   }
@@ -362,12 +370,13 @@ struct awaitable {
   awaitable& operator=(awaitable&) = delete;
 
   /// enable move
-  awaitable(awaitable&& other) noexcept : current_coro_handle_(other.current_coro_handle_) {
+  awaitable(awaitable&& other) noexcept : current_coro_handle_(std::exchange(other.current_coro_handle_, nullptr)) {
     CORO_DEBUG_LIFECYCLE("awaitable: move(c): %p to %p, h: %p", &other, this, current_coro_handle_.address());
+#if defined(CORO_DEBUG_ASYNC_STACK) && !defined(CORO_DISABLE_EXCEPTION)
     if (current_coro_handle_) {
       current_coro_handle_.promise().awaitable_ = this;
     }
-    other.current_coro_handle_ = nullptr;
+#endif
   }
   awaitable& operator=(awaitable&& other) noexcept {
     CORO_DEBUG_LIFECYCLE("awaitable: move(=): %p to %p, h: %p", &other, this, current_coro_handle_.address());
@@ -376,14 +385,18 @@ struct awaitable {
         if (current_coro_handle_.done() || !current_coro_handle_.promise().started_) {
           current_coro_handle_.destroy();
         } else {
+          current_coro_handle_.promise().detached_ = true;
+#if defined(CORO_DEBUG_ASYNC_STACK) && !defined(CORO_DISABLE_EXCEPTION)
           current_coro_handle_.promise().awaitable_ = nullptr;
+#endif
         }
       }
-      current_coro_handle_ = other.current_coro_handle_;
+      current_coro_handle_ = std::exchange(other.current_coro_handle_, nullptr);
+#if defined(CORO_DEBUG_ASYNC_STACK) && !defined(CORO_DISABLE_EXCEPTION)
       if (current_coro_handle_) {
         current_coro_handle_.promise().awaitable_ = this;
       }
-      other.current_coro_handle_ = nullptr;
+#endif
     }
     return *this;
   }
@@ -448,9 +461,15 @@ struct awaitable {
     auto owner = std::make_shared<awaitable<T>>(std::move(*this));
     owner->current_coro_handle_.promise().executor_ = exec_to_use;
     exec_to_use->dispatch([coro = std::move(owner)]() mutable {
-      CORO_DEBUG_LIFECYCLE("awaitable: resume begin: %p, h: %p", coro.get(), coro->current_coro_handle_.address());
       auto handle = std::exchange(coro->current_coro_handle_, {});
+      if (!handle) {
+        return;
+      }
+      CORO_DEBUG_LIFECYCLE("awaitable: resume begin: %p, h: %p", coro.get(), handle.address());
+      handle.promise().detached_ = true;
+#if defined(CORO_DEBUG_ASYNC_STACK) && !defined(CORO_DISABLE_EXCEPTION)
       handle.promise().awaitable_ = nullptr;
+#endif
       if (handle.done()) {
         handle.destroy();
       } else {

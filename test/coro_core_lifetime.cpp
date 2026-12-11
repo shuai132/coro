@@ -141,10 +141,15 @@ void test_detach_queued_start_ownership() {
     ASSERT(selected.pending_ && !fallback.pending_);
     ASSERT(live == 1);
     ASSERT(!completed);
+    auto duplicate = selected.pending_;
     if (!discard) {
       selected.pending_();
+      // The completed frame is destroyed immediately even while a callback copy still exists.
+      ASSERT(live == 0);
+      duplicate();
     }
     selected.pending_ = nullptr;
+    duplicate = nullptr;
     ASSERT(completed == !discard);
     ASSERT(live == 0);
     check_coro_leak();
