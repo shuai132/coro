@@ -128,6 +128,15 @@ I have also learned about some well-known C++20 coroutine open-source libraries,
   These open-source libraries all have their unique designs. After later seeing the implementation of `async_simple`, I
   was surprised to find that many designs are very similar! But the details and trade-offs are different.
 
+### Design Philosophy and Trade-offs
+
+`coro` intentionally stays small, readable, and predictable rather than trying to be an all-in-one runtime:
+
+- **Tasks and synchronization, not an OS I/O framework**: `coro` provides async tasks, combinators, and coroutine synchronization primitives. Built-in executors (`executor_loop`, `executor_poll`) focus on simple single-thread driving; for production networking or multi-core thread pools, plug in an external runtime such as Asio via `asio_executor` rather than duplicating `epoll`/`kqueue`/`io_uring` or a work-stealing pool.
+- **Clarity and determinism over lock-free everything**: Wait queues are intrusive (avoiding per-wait heap allocations), and primitives use a `MUTEX` template parameter (`std::mutex` for `_mt`, `dummy_mutex` for `_st`) so single-threaded code pays zero lock overhead while multithreaded code remains straightforward to reason about and verify under TSan.
+- **Explicit lifetime and cooperative stopping**: Rather than threading implicit cancellation hooks through every primitive and timer, `coro` favors structured task ownership via `async_scope` and explicit cooperative shutdown (`event`, `channel::close()`, `wait_group`).
+- **Pay only for what you enable**: Optional capabilities such as `CORO_ENABLE_FRAME_CACHE`, `CORO_ENABLE_LOCAL_STORAGE`, `CORO_DEBUG_ASYNC_STACK`, `CORO_DISABLE_EXCEPTION`, and `CORO_SINGLE_THREAD` stay opt-in so default builds remain lean and portable, including `-fno-exceptions` environments.
+
 ## API Overview
 
 | Name                                         | Description                                           |
@@ -135,8 +144,9 @@ I have also learned about some well-known C++20 coroutine open-source libraries,
 | `coro::async<T>`                             | Async task type, supports `co_await` and `co_return`  |
 | `coro::spawn(executor, awaitable)`           | Spawn a coroutine on an executor                      |
 | `coro::spawn_local(awaitable)`               | Spawn a coroutine on the current executor             |
-| `coro::when_all(awaitables...) -> awaitable` | Wait for all tasks to complete                        |
-| `coro::when_any(awaitables...) -> awaitable` | Wait for any task to complete                         |
+| `coro::when_all(awaitables...) -> awaitable` | Wait for all tasks to complete (variadic or `std::vector`) |
+| `coro::when_any(awaitables...) -> awaitable` | Wait for any task to complete (variadic or `std::vector`)  |
+| `coro::async_scope`                          | Structured scope that tracks spawned tasks until `join()`  |
 | `coro::sleep(duration)`                      | Async wait for specified duration (chrono duration)   |
 | `coro::delay(ms)`                            | Async wait for specified milliseconds                 |
 | `co_await chrono_duration`                   | Async wait directly (e.g., `co_await 1s`)             |
@@ -530,6 +540,13 @@ async<void> example() {
     // If only one non-void task, returns value directly (not tuple)
     int result = co_await when_all(task3(), task1(), task3());
     // result = 1
+
+    // Dynamic number of homogeneous tasks via std::vector
+    std::vector<async<int>> batch;
+    batch.push_back(task1());
+    batch.push_back(task2());
+    std::vector<int> values = co_await when_all(std::move(batch));
+    // values = {1, 2}
 }
 ```
 
@@ -557,7 +574,33 @@ async<void> example() {
 
 `when_any()` requires at least one awaitable. It returns when the first task completes and does not cancel the remaining
 tasks; slower tasks continue running on their executors.
+A `std::vector<async<T>>` overload is also provided, returning `std::pair<size_t, T>` (or `size_t` for `void`).
 To stop remaining tasks and safely release shared resources, see [Cooperative Stop and Cleanup](docs/cooperative-stop.md).
+
+### async_scope
+
+Track dynamically spawned tasks within a structured scope and await their completion before leaving the scope:
+
+```cpp
+#include "coro/async_scope.hpp"
+
+async<void> example() {
+    coro::async_scope scope;
+    int total = 0;
+
+    for (int i = 1; i <= 4; ++i) {
+        co_await scope.spawn_local([](int& acc, int v) -> async<void> {
+            co_await sleep(10ms);
+            acc += v;
+        }(total, i));
+    }
+
+    // Waits for all spawned tasks to finish (and rethrows the first exception if exceptions are enabled)
+    co_await scope.join();
+}
+```
+
+Use `async_scope_mt` (default `async_scope`) across threads and `async_scope_st` on a single thread. Every spawned task must be joined via `co_await scope.join()` before the scope is destroyed.
 
 ## Mutex
 
@@ -1623,6 +1666,7 @@ For the no-exception configuration, use `-DCMAKE_CXX_FLAGS=-fno-exceptions -DCOR
 | `CORO_BUILD_TEST`              | ON (as main project) | Build tests               |
 | `CORO_BUILD_EXAMPLES` | ON (as main project) | Build standalone usage examples |
 | `CORO_BUILD_BENCHMARKS` | OFF | Build optional coroutine and resource comparisons |
+| `CORO_BUILD_MICROBENCH` | OFF | Build standalone zero-dependency microbenchmarks |
 | `CORO_ENABLE_FRAME_CACHE` | OFF | Enable per-thread coroutine frame caching |
 | `CORO_FRAME_CACHE_SLOTS` | 2 | Maximum cached frames per thread (positive integer) |
 | `CORO_FRAME_CACHE_MAX_BYTES` | 512 | Maximum cacheable frame size in bytes (positive integer) |

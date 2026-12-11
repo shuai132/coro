@@ -113,6 +113,15 @@ Apple M2 / Apple Clang 21 / Release；每轮 100 万次，11 轮中位数。单�
 
   这些开源库都有自己独到的设计。后来看到`async_simple`的实现后，惊奇的发现有很多设计都很类似！但是细节和取舍又有所不同。
 
+### 设计哲学与取舍
+
+`coro` 刻意保持小巧、可读、行为可预期，而不是试图成为大而全的运行时框架：
+
+- **聚焦任务、组合器与同步原语，不重复造 OS 网络栈与线程池**：内置的 `executor_loop` / `executor_poll` 专注简洁的单线程驱动；需要高并发网络 I/O 或多核线程池时，通过 `asio_executor` 等适配器接入成熟运行时，而不是自己维护 `epoll`/`kqueue`/`io_uring` 或 work-stealing 线程池。
+- **优先清晰与确定性，不盲目追求全员无锁**：等待队列全部采用侵入式链表（避免挂起时堆分配），同步原语通过 `MUTEX` 模板参数区分 `_mt`（`std::mutex`）和 `_st`（`dummy_mutex`），单线程零锁开销，多线程保持逻辑直观、便于 TSan 验证。
+- **显式生命周期与协作式停止**：不向每个原语和定时器强行侵入隐式取消钩子，而是通过 `async_scope` 管理派生任务生命周期，配合 `event`、`channel::close()`、`wait_group` 做显式协作式停机。
+- **按需付费，保持核心精简**：`CORO_ENABLE_FRAME_CACHE`、`CORO_ENABLE_LOCAL_STORAGE`、`CORO_DEBUG_ASYNC_STACK`、`CORO_DISABLE_EXCEPTION`、`CORO_SINGLE_THREAD` 均按需启用，默认构建保持轻量可移植，并支持 `-fno-exceptions` 无异常环境。
+
 ## API 概览
 
 | 名称                                           | 说明                                 |
@@ -120,8 +129,9 @@ Apple M2 / Apple Clang 21 / Release；每轮 100 万次，11 轮中位数。单�
 | `coro::async<T>`                             | 异步任务类型，支持 `co_await` 和 `co_return` |
 | `coro::spawn(executor, awaitable)`           | 在执行器上启动协程                          |
 | `coro::spawn_local(awaitable)`               | 在当前执行器上启动协程                        |
-| `coro::when_all(awaitables...) -> awaitable` | 等待所有任务完成                           |
-| `coro::when_any(awaitables...) -> awaitable` | 等待任意一个任务完成                         |
+| `coro::when_all(awaitables...) -> awaitable` | 等待所有任务完成（支持变参及 `std::vector`） |
+| `coro::when_any(awaitables...) -> awaitable` | 等待任意一个任务完成（支持变参及 `std::vector`） |
+| `coro::async_scope`                          | 结构化并发作用域，追踪派生任务并在 `join()` 回收 |
 | `coro::sleep(duration)`                      | 异步等待指定时间（chrono duration）          |
 | `coro::delay(ms)`                            | 异步等待指定毫秒数                          |
 | `co_await chrono_duration`                   | 直接异步等待（例如`co_await 1s`）            |
@@ -502,6 +512,13 @@ async<void> example() {
     // 如果只有一个非 void 任务，直接返回值（不是 tuple）
     int result = co_await when_all(task3(), task1(), task3());
     // result = 1
+
+    // 动态数量的同类任务可使用 std::vector 重载
+    std::vector<async<int>> batch;
+    batch.push_back(task1());
+    batch.push_back(task2());
+    std::vector<int> values = co_await when_all(std::move(batch));
+    // values = {1, 2}
 }
 ```
 
@@ -529,7 +546,33 @@ async<void> example() {
 
 `when_any()` 至少需要一个 awaitable。它会在第一个任务完成时返回，但不会取消其他任务；较慢的任务会继续在各自
 executor 上运行。
+同样提供 `std::vector<async<T>>` 重载，返回 `std::pair<size_t, T>`（`void` 任务返回获胜索引 `size_t`）。
 如需停止剩余任务并安全释放共享资源，参见[协作式停止与收尾](docs/cooperative-stop_CN.md)。
+
+### async_scope
+
+在结构化作用域内追踪所有动态派生的协程，并在离开作用域前通过 `join()` 等待其全部结束：
+
+```cpp
+#include "coro/async_scope.hpp"
+
+async<void> example() {
+    coro::async_scope scope;
+    int total = 0;
+
+    for (int i = 1; i <= 4; ++i) {
+        co_await scope.spawn_local([](int& acc, int v) -> async<void> {
+            co_await sleep(10ms);
+            acc += v;
+        }(total, i));
+    }
+
+    // 等待所有派生任务结束（启用异常时会重新抛出首个异常）
+    co_await scope.join();
+}
+```
+
+跨线程使用 `async_scope_mt`（默认 `async_scope`），单线程使用 `async_scope_st`。销毁作用域前必须调用 `co_await scope.join()` 回收所有派生任务。
 
 ## Mutex
 
@@ -1551,6 +1594,7 @@ ctest --test-dir build_wasm --output-on-failure
 | `CORO_BUILD_TEST`              | ON (当作为主项目) | 构建测试                |
 | `CORO_BUILD_EXAMPLES` | 作为主项目时 ON | 构建最小可运行示例 |
 | `CORO_BUILD_BENCHMARKS` | OFF | 构建可选协程性能与资源对比 |
+| `CORO_BUILD_MICROBENCH` | OFF | 构建零外部依赖的本地微基准测试 |
 | `CORO_ENABLE_FRAME_CACHE` | OFF | 启用每线程协程帧缓存 |
 | `CORO_FRAME_CACHE_SLOTS` | 2 | 每线程最多缓存帧数（正整数） |
 | `CORO_FRAME_CACHE_MAX_BYTES` | 512 | 可缓存的单帧字节上限（正整数） |

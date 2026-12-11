@@ -137,3 +137,15 @@ python3 benchmark/record_instructions.py
 ```
 
 结果见 [instructions-arm64.json](instructions-arm64.json)；环境准备、指标含义及 CI 行为见 [使用说明](arm64.md)。
+
+## 本地组件微基准（无外部依赖）
+
+无需下载第三方库，覆盖核心任务、调度与同步原语单点耗时：
+
+```bash
+cmake -S . -B build_release -DCMAKE_BUILD_TYPE=Release \
+  -DCORO_BUILD_TEST=OFF -DCORO_BUILD_EXAMPLES=OFF -DCORO_BUILD_MICROBENCH=ON
+cmake --build build_release -j
+./build_release/coro_microbench 200000
+./build_release/coro_microbench_frame_cache 200000
+```
