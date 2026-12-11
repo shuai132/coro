@@ -1000,28 +1000,34 @@ async<void> coro_local_exception_test() {
   ASSERT(!caught);
   throwing_local_value::fail_default = false;
 
-  for (bool fail_copy : {true, false}) {
-    throwing_local_value::fail_copy = fail_copy;
-    throwing_local_value::fail_move = !fail_copy;
-    caught = false;
-    try {
-      [[maybe_unused]] auto value = co_await storage.get();
-    } catch (const std::runtime_error& error) {
-      ASSERT(std::string_view(error.what()) == (fail_copy ? "local copy failed" : "local move failed"));
-      caught = true;
-    }
-    ASSERT(caught);
-    caught = false;
-    try {
-      [[maybe_unused]] auto value = co_await storage.get_optional();
-    } catch (const std::runtime_error& error) {
-      ASSERT(std::string_view(error.what()) == (fail_copy ? "local copy failed" : "local move failed"));
-      caught = true;
-    }
-    ASSERT(caught);
+  throwing_local_value::fail_copy = true;
+  caught = false;
+  try {
+    [[maybe_unused]] auto value = co_await storage.get();
+  } catch (const std::runtime_error& error) {
+    ASSERT(std::string_view(error.what()) == "local copy failed");
+    caught = true;
   }
+  ASSERT(caught);
+  caught = false;
+  try {
+    [[maybe_unused]] auto value = co_await storage.get_optional();
+  } catch (const std::runtime_error& error) {
+    ASSERT(std::string_view(error.what()) == "local copy failed");
+    caught = true;
+  }
+  ASSERT(caught);
   throwing_local_value::fail_copy = false;
-  throwing_local_value::fail_move = false;
+
+  // Direct return from await_resume avoids moving the copied value.
+  {
+    throwing_local_value::fail_move = true;
+    auto copied = co_await storage.get();
+    ASSERT(copied.value == 7);
+    auto copied_opt = co_await storage.get_optional();
+    ASSERT(copied_opt && copied_opt->value == 7);
+    throwing_local_value::fail_move = false;
+  }
   {
     throwing_local_value value{5};
     throwing_local_value::fail_move = true;
@@ -1052,7 +1058,76 @@ async<void> coro_local_exception_test() {
 }
 #endif
 
+struct lightweight_get_value {
+  static inline int defaults = 0;
+  static inline int copies = 0;
+  static inline int moves = 0;
+
+  int value = 0;
+  char padding[64]{};
+
+  lightweight_get_value() : value(11) {
+    ++defaults;
+  }
+  explicit lightweight_get_value(int v) : value(v) {}
+  lightweight_get_value(const lightweight_get_value& other) : value(other.value) {
+    ++copies;
+  }
+  lightweight_get_value(lightweight_get_value&& other) noexcept : value(other.value) {
+    ++moves;
+  }
+  lightweight_get_value& operator=(const lightweight_get_value&) = default;
+  lightweight_get_value& operator=(lightweight_get_value&&) noexcept = default;
+};
+
+async<void> coro_local_lightweight_get_awaiter_test() {
+  static coro_local<lightweight_get_value> storage;
+  static_assert(sizeof(decltype(storage.get())) == 2 * sizeof(void*));
+  static_assert(sizeof(decltype(storage.get_optional())) == 2 * sizeof(void*));
+
+  lightweight_get_value::defaults = 0;
+  lightweight_get_value::copies = 0;
+  lightweight_get_value::moves = 0;
+
+  auto missing = co_await storage.get();
+  ASSERT(missing.value == 11);
+  ASSERT(lightweight_get_value::defaults == 1);
+  ASSERT(lightweight_get_value::copies == 0);
+  ASSERT(lightweight_get_value::moves == 0);
+
+  auto missing_opt = co_await storage.get_optional();
+  ASSERT(!missing_opt.has_value());
+  ASSERT(lightweight_get_value::defaults == 1);
+  ASSERT(lightweight_get_value::copies == 0);
+  ASSERT(lightweight_get_value::moves == 0);
+
+  co_await storage.set(lightweight_get_value(77));
+  lightweight_get_value::defaults = 0;
+  lightweight_get_value::copies = 0;
+  lightweight_get_value::moves = 0;
+
+  auto stored = co_await storage.get();
+  ASSERT(stored.value == 77);
+  ASSERT(lightweight_get_value::defaults == 0);
+  ASSERT(lightweight_get_value::copies == 1);
+  ASSERT(lightweight_get_value::moves == 0);
+
+  auto stored_opt = co_await storage.get_optional();
+  ASSERT(stored_opt.has_value() && stored_opt->value == 77);
+  ASSERT(lightweight_get_value::defaults == 0);
+  ASSERT(lightweight_get_value::copies == 2);
+  ASSERT(lightweight_get_value::moves == 0);
+
+  auto get_aw = storage.get();
+  auto via_var = co_await get_aw;
+  ASSERT(via_var.value == 77);
+  auto opt_aw = storage.get_optional();
+  auto opt_via_var = co_await opt_aw;
+  ASSERT(opt_via_var.has_value() && opt_via_var->value == 77);
+}
+
 async<void> run_all_tests() {
+  co_await coro_local_lightweight_get_awaiter_test();
   co_await coro_local_direct_construction_test();
   co_await test_lazy_local_overrides();
   co_await coro_local_key_identity_test();

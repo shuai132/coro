@@ -57,50 +57,46 @@ struct coro_local {
   // Awaiter for getting the stored value
   struct get_awaiter {
     const coro_local* self_;
-    std::optional<T> result_{};
+    const T* result_ = nullptr;
 
     [[nodiscard]] bool await_ready() const noexcept {
       return false;
     }
 
     template <typename Promise>
-    bool await_suspend(std::coroutine_handle<Promise> h) {
-      T* ptr = self_->find_in_storage(h.promise());
-      if (ptr) {
-        result_.emplace(*ptr);
-      } else {
-        result_.emplace();
-      }
+    bool await_suspend(std::coroutine_handle<Promise> h) noexcept {
+      result_ = self_->find_in_storage(h.promise());
       return false;  // Don't actually suspend
     }
 
-    T await_resume() noexcept(std::is_nothrow_move_constructible_v<T>) {
-      return std::move(*result_);
+    T await_resume() noexcept(std::is_nothrow_copy_constructible_v<T>&& std::is_nothrow_default_constructible_v<T>) {
+      if (result_) {
+        return *result_;
+      }
+      return T{};
     }
   };
 
   // Awaiter for getting optional value (returns std::optional<T>)
   struct get_optional_awaiter {
     const coro_local* self_;
-    std::optional<T> result_{};
+    const T* result_ = nullptr;
 
     [[nodiscard]] bool await_ready() const noexcept {
       return false;
     }
 
     template <typename Promise>
-    bool await_suspend(std::coroutine_handle<Promise> h) {
-      T* ptr = self_->find_in_storage(h.promise());
-      if (ptr) {
-        result_.emplace(*ptr);
-      } else {
-        result_.reset();
-      }
+    bool await_suspend(std::coroutine_handle<Promise> h) noexcept {
+      result_ = self_->find_in_storage(h.promise());
       return false;
     }
 
-    std::optional<T> await_resume() noexcept(std::is_nothrow_move_constructible_v<T>) {
-      return std::move(result_);
+    std::optional<T> await_resume() noexcept(std::is_nothrow_copy_constructible_v<T>) {
+      if (result_) {
+        return std::optional<T>{*result_};
+      }
+      return std::nullopt;
     }
   };
 
