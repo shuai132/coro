@@ -201,7 +201,7 @@ awaitable<void> when_all_task(awaitable<T> task, shared_ptr<State> state) {
 // Awaiter for getting executor
 template <typename State>
 struct when_all_init_state_awaiter {
-  shared_ptr<State> state_;
+  State* state_;
 
   bool await_ready() const noexcept {
     return false;
@@ -293,50 +293,54 @@ using when_all_result_type_t = typename when_all_result_type_from_tuple<typename
 // Helper for expanding parameter pack
 template <typename... Awaitables, size_t... Is>
 awaitable<when_all_result_type_t<awaitable_result_t<Awaitables>...>> when_all_impl(std::index_sequence<Is...>, Awaitables... awaitables) {
-  using result_tuple = when_all_result_type_t<awaitable_result_t<Awaitables>...>;
-  using state_type = when_all_state<awaitable_result_t<Awaitables>...>;
-  auto state = make_shared<state_type>();
+  if constexpr (sizeof...(Awaitables) == 0) {
+    co_return std::tuple<>{};
+  } else {
+    using result_tuple = when_all_result_type_t<awaitable_result_t<Awaitables>...>;
+    using state_type = when_all_state<awaitable_result_t<Awaitables>...>;
+    auto state = make_shared<state_type>();
 
-  // Init state from current coroutine context
-  co_await when_all_init_state_awaiter<state_type>{state};
+    // Init state from current coroutine context
+    co_await when_all_init_state_awaiter<state_type>{state.get()};
 
-  // Launch all tasks
+    // Launch all tasks
 #ifndef CORO_DISABLE_EXCEPTION
-  size_t launched_count = 0;
-  std::exception_ptr launch_failure;
+    size_t launched_count = 0;
+    std::exception_ptr launch_failure;
 #endif
-  [[maybe_unused]] auto launch_task = [&]<size_t I, typename Aw>(executor* parent_exec, Aw& aw) {
-    auto* exec = aw.get_executor() ? aw.get_executor() : parent_exec;
-    assert(exec && "when_all requires an executor unless every child awaitable is already bound to one");
-    auto task = when_all_task<I>(std::move(aw), state);
+    [[maybe_unused]] auto launch_task = [&]<size_t I, typename Aw>(executor* parent_exec, Aw& aw) {
+      auto* exec = aw.get_executor() ? aw.get_executor() : parent_exec;
+      assert(exec && "when_all requires an executor unless every child awaitable is already bound to one");
+      auto task = when_all_task<I>(std::move(aw), state);
 #ifdef CORO_DEBUG_ASYNC_STACK
-    task.current_coro_handle_.promise().debug_node_.set_parent(state->debug_parent_id_);
+      task.current_coro_handle_.promise().debug_node_.set_parent(state->debug_parent_id_);
 #endif
-    task.bind_executor(*exec).detach(*exec);
+      task.bind_executor(*exec).detach(*exec);
 #ifndef CORO_DISABLE_EXCEPTION
-    ++launched_count;
+      ++launched_count;
 #endif
-  };
+    };
 #ifndef CORO_DISABLE_EXCEPTION
-  try {
+    try {
 #endif
-    (launch_task.template operator()<Is>(state->parent_exec, awaitables), ...);
+      (launch_task.template operator()<Is>(state->parent_exec, awaitables), ...);
 #ifndef CORO_DISABLE_EXCEPTION
-  } catch (...) {
-    launch_failure = std::current_exception();
-  }
-  if (launch_failure) {
-    {
-      std::lock_guard<when_mutex> lock(state->mtx);
-      // Count the failed launch as an error, then wait for the children already started.
-      state->total_count = launched_count + 1;
+    } catch (...) {
+      launch_failure = std::current_exception();
     }
-    state->set_exception(std::exchange(launch_failure, {}));
-  }
+    if (launch_failure) {
+      {
+        std::lock_guard<when_mutex> lock(state->mtx);
+        // Count the failed launch as an error, then wait for the children already started.
+        state->total_count = launched_count + 1;
+      }
+      state->set_exception(std::exchange(launch_failure, {}));
+    }
 #endif
 
-  // Wait for all to complete
-  co_return co_await when_all_awaiter<state_type, result_tuple>{state};
+    // Wait for all to complete
+    co_return co_await when_all_awaiter<state_type, result_tuple>{std::move(state)};
+  }
 }
 
 }  // namespace detail
@@ -553,7 +557,7 @@ struct when_any_result : when_any_result_impl_selector<all_void<Ts...>::value, T
 // Awaiter for getting executor in when_any
 template <typename State>
 struct when_any_init_state_awaiter {
-  shared_ptr<State> state_;
+  State* state_;
 
   bool await_ready() const noexcept {
     return false;
@@ -635,7 +639,7 @@ struct when_any_awaiter : when_any_awaiter_impl<State, ResultType, all_void<Ts..
   using base = when_any_awaiter_impl<State, ResultType, all_void<Ts...>::value>;
   using base::state_;
 
-  explicit when_any_awaiter(shared_ptr<State> state) : base{state} {}
+  explicit when_any_awaiter(shared_ptr<State> state) : base{std::move(state)} {}
 };
 
 // Helper for expanding parameter pack
@@ -646,7 +650,7 @@ awaitable<when_any_result<awaitable_result_t<Awaitables>...>> when_any_impl(std:
   auto state = make_shared<state_type>();
 
   // Init state from current coroutine context
-  co_await when_any_init_state_awaiter<state_type>{state};
+  co_await when_any_init_state_awaiter<state_type>{state.get()};
 
   // Launch all tasks
 #ifndef CORO_DISABLE_EXCEPTION
@@ -675,7 +679,7 @@ awaitable<when_any_result<awaitable_result_t<Awaitables>...>> when_any_impl(std:
 #endif
 
   // Wait for first to complete
-  co_return co_await when_any_awaiter<state_type, result_type, awaitable_result_t<Awaitables>...>{state};
+  co_return co_await when_any_awaiter<state_type, result_type, awaitable_result_t<Awaitables>...>{std::move(state)};
 }
 
 }  // namespace detail
