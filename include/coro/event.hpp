@@ -137,9 +137,8 @@ struct event_t {
 
   // Check if the event is set (non-blocking)
   // Returns true if the event is set
-  bool is_set() const noexcept(noexcept(std::declval<MUTEX&>().lock())) {
-    std::lock_guard<MUTEX> lock(mutex_);
-    return set_.load(std::memory_order_relaxed);
+  bool is_set() const noexcept {
+    return set_.load(std::memory_order_acquire);
   }
 
  private:

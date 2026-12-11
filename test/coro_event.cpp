@@ -14,17 +14,14 @@ using namespace coro;
 void test_event_lock_failure() {
   static_assert(noexcept(std::declval<event_st&>().clear()));
   static_assert(noexcept(std::declval<const event_st&>().is_set()));
+  static_assert(noexcept(std::declval<const event_mt&>().is_set()));
   static_assert(noexcept(std::declval<const event_mt&>().wait().await_ready()));
   static_assert(noexcept(std::declval<const event_st&>().wait().await_ready()));
   static_assert(!noexcept(std::declval<event_mt&>().clear()));
-  static_assert(!noexcept(std::declval<const event_mt&>().is_set()));
 #ifndef CORO_DISABLE_EXCEPTION
   event_t<exception_mutex> event(true);
   expect_lock_failure([&] {
     event.clear();
-  });
-  expect_lock_failure([&] {
-    (void)event.is_set();
   });
   ASSERT(event.is_set());
   event.clear();

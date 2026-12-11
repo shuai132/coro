@@ -15,15 +15,18 @@
 using namespace coro;
 
 void test_wait_group_lock_failure() {
-  static_assert(!noexcept(std::declval<wait_group&>().wait().await_ready()));
+  static_assert(noexcept(std::declval<wait_group&>().wait().await_ready()));
   static_assert(noexcept(std::declval<wait_group_st&>().wait().await_ready()));
+  static_assert(noexcept(std::declval<const wait_group&>().get_count()));
+  static_assert(noexcept(std::declval<const wait_group_st&>().get_count()));
 #ifndef CORO_DISABLE_EXCEPTION
   wait_group_t<exception_mutex> group;
   auto waiting = group.wait();
-  expect_lock_failure([&] {
-    (void)waiting.await_ready();
-  });
   ASSERT(waiting.await_ready());
+  ASSERT(group.get_count() == 0);
+  expect_lock_failure([&] {
+    group.add(1);
+  });
   ASSERT(group.get_count() == 0);
 #endif
 }
@@ -31,6 +34,7 @@ void test_wait_group_lock_failure() {
 async<void> wait_group_registration_lifetime(registration_lifetime_state& state) {
   wait_group_t<registration_lifetime_mutex> group;
   group.add(1);
+  state.trigger_unlock = 1;
   state.release = [&] {
     group.done();
   };

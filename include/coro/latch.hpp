@@ -73,12 +73,12 @@ struct latch_t {
 
   // Try to wait (non-blocking check)
   // Returns true if the latch count is zero
-  bool try_wait() const noexcept(noexcept(std::declval<MUTEX&>().lock())) {
+  bool try_wait() const noexcept {
     return wg_.get_count() == 0;
   }
 
   // Get current counter value (for debugging/testing)
-  int get_count() const noexcept(noexcept(std::declval<MUTEX&>().lock())) {
+  int get_count() const noexcept {
     return wg_.get_count();
   }
 

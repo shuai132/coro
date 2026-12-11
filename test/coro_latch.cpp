@@ -11,13 +11,21 @@
 using namespace coro;
 
 void test_latch_lock_failure() {
-  static_assert(!noexcept(std::declval<latch&>().try_wait()));
-  static_assert(noexcept(std::declval<latch_st&>().try_wait()));
+  static_assert(noexcept(std::declval<const latch&>().try_wait()));
+  static_assert(noexcept(std::declval<const latch_st&>().try_wait()));
+  static_assert(noexcept(std::declval<const latch&>().get_count()));
+  static_assert(noexcept(std::declval<const latch_st&>().get_count()));
+  static_assert(noexcept(std::declval<const latch&>().wait().await_ready()));
+  static_assert(noexcept(std::declval<const latch_st&>().wait().await_ready()));
 #ifndef CORO_DISABLE_EXCEPTION
-  latch_t<exception_mutex> latch(0);
+  latch_t<exception_mutex> latch(1);
+  ASSERT(!latch.try_wait());
+  ASSERT(latch.get_count() == 1);
   expect_lock_failure([&] {
-    (void)latch.try_wait();
+    latch.count_down();
   });
+  ASSERT(!latch.try_wait());
+  latch.count_down();
   ASSERT(latch.try_wait());
 #endif
 }

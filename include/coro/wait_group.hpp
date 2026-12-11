@@ -5,9 +5,11 @@
 #include <climits>
 #include <coroutine>
 #include <mutex>
+#include <type_traits>
 #include <utility>
 
 #include "coro/coro.hpp"
+#include "coro/detail/atomic_st.hpp"
 #include "coro/detail/resume.hpp"
 #include "coro/detail/thread_support.hpp"
 #include "coro/detail/waiter_registration.hpp"
@@ -40,7 +42,7 @@ struct wait_group_t {
   wait_group_t() : counter_(0), head_(nullptr), tail_(nullptr) {}
 
   ~wait_group_t() {
-    assert(counter_ == 0);
+    assert(counter_.load(std::memory_order_relaxed) == 0);
     assert(head_ == nullptr);
     assert(tail_ == nullptr);
   }
@@ -57,13 +59,14 @@ struct wait_group_t {
 
     {
       std::lock_guard<MUTEX> lock(mutex_);
-      const auto new_counter = static_cast<long long>(counter_) + delta;
+      const auto new_counter = static_cast<long long>(counter_.load(std::memory_order_relaxed)) + delta;
       assert(new_counter >= 0);
       assert(new_counter <= INT_MAX);
-      counter_ = static_cast<int>(new_counter);
+      const int updated = static_cast<int>(new_counter);
+      counter_.store(updated, std::memory_order_release);
 
       // Check if counter reached zero and collect waiters
-      if (counter_ == 0) {
+      if (updated == 0) {
         nodes_to_resume = head_;
         head_ = nullptr;
         tail_ = nullptr;
@@ -99,10 +102,9 @@ struct wait_group_t {
     wait_group_t* wg_;
     waiter_node node_{};
 
-    bool await_ready() noexcept(noexcept(std::declval<MUTEX&>().lock())) {
+    bool await_ready() const noexcept {
       // Check if counter is already zero
-      std::lock_guard<MUTEX> lock(wg_->mutex_);
-      return wg_->counter_ == 0;
+      return wg_->counter_.load(std::memory_order_acquire) == 0;
     }
 
     template <typename Promise>
@@ -117,7 +119,7 @@ struct wait_group_t {
         std::lock_guard<MUTEX> lock(wg_->mutex_);
 
         // Double check counter after acquiring lock
-        if (wg_->counter_ == 0) {
+        if (wg_->counter_.load(std::memory_order_relaxed) == 0) {
           return false;  // Don't suspend
         }
 
@@ -153,13 +155,12 @@ struct wait_group_t {
   }
 
   // Get current counter value (for debugging/testing)
-  int get_count() const noexcept(noexcept(std::declval<MUTEX&>().lock())) {
-    std::lock_guard<MUTEX> lock(mutex_);
-    return counter_;
+  int get_count() const noexcept {
+    return counter_.load(std::memory_order_acquire);
   }
 
  private:
-  int counter_;          // Current counter value
+  std::conditional_t<std::is_same_v<MUTEX, dummy_mutex>, detail::atomic_st<int>, std::atomic<int>> counter_;  // Current counter value
   mutable MUTEX mutex_;  // Internal mutex to protect counter and queue
   waiter_node* head_;    // Head of waiting list
   waiter_node* tail_;    // Tail of waiting list
