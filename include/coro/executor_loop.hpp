@@ -36,27 +36,38 @@ class executor_loop : public executor_poll {
 
   // Like poll_one(), call only from one fixed thread. stop() wakes the loop without draining queued work.
   void run_loop() {
+    ensure_running_thread_token();
     for (;;) {
-      if (poll_one()) {
-        continue;
+      queued_task task;
+      {
+        std::unique_lock<std::mutex> lock(queue_mutex_);
+        for (;;) {
+          if (stop_.load(std::memory_order_acquire)) {
+            return;
+          }
+          task = get_next_task_locked();
+          if (task) {
+            break;
+          }
+          struct wait_guard {
+            bool& waiting;
+            ~wait_guard() {
+              waiting = false;
+            }
+          };
+          waiting_ = true;
+          wait_guard guard{waiting_};
+          if (delayed_task_queue_.empty() || delayed_task_queue_.top().execute_at == std::chrono::steady_clock::time_point::max()) {
+            condition_.wait(lock);
+          } else {
+            auto next_wakeup = delayed_task_queue_.top().execute_at;
+            condition_.wait_until(lock, next_wakeup);
+          }
+        }
       }
-
-      // Recheck under the posting lock so a submission cannot be lost between polling and waiting.
-      std::unique_lock<std::mutex> lock(queue_mutex_);
-      if (stop_.load(std::memory_order_acquire)) {
-        return;
+      if (task.callable()) {
+        task();
       }
-      if (!task_queue_.empty()) {
-        continue;
-      }
-      waiting_ = true;
-      if (delayed_task_queue_.empty()) {
-        condition_.wait(lock);
-      } else {
-        auto next_wakeup = delayed_task_queue_.top().execute_at;
-        condition_.wait_until(lock, next_wakeup);
-      }
-      waiting_ = false;
     }
   }
 };

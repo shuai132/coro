@@ -20,6 +20,13 @@ class executor_poll : public executor_base {
     return reinterpret_cast<std::uintptr_t>(&token);
   }
 
+  void ensure_running_thread_token() noexcept {
+    // Only this fixed polling thread initializes the token; the check needs no acquire ordering.
+    if (!running_thread_token_.load(std::memory_order_relaxed)) {
+      running_thread_token_.store(current_thread_token(), std::memory_order_release);
+    }
+  }
+
  public:
   executor_poll() = default;
   ~executor_poll() override = default;
@@ -32,10 +39,7 @@ class executor_poll : public executor_base {
   // Call only from one fixed thread. Each call executes at most one ready task; after stop(), none.
   // Return the number of ready tasks invoked (0 or 1), skipping empty callbacks without waiting.
   std::size_t poll_one() {
-    // Only this fixed polling thread initializes the token; the check needs no acquire ordering.
-    if (!running_thread_token_.load(std::memory_order_relaxed)) {
-      running_thread_token_.store(current_thread_token(), std::memory_order_release);
-    }
+    ensure_running_thread_token();
 
     while (auto task = get_next_task()) {
       if (task.callable()) {
@@ -49,6 +53,9 @@ class executor_poll : public executor_base {
   // After the first poll_one(), dispatch inline on that fixed thread, including between polls and after stop().
   // Other callers use post(), which rejects submissions after stop().
   void dispatch(std::function<void()> fn) override {
+    if (!fn) {
+      return;
+    }
     if (running_thread_token_.load(std::memory_order_acquire) == current_thread_token()) {
       fn();
     } else {

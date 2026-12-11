@@ -64,7 +64,7 @@ class executor_base : public coro::executor {
   struct DelayedTaskCompare {
     bool operator()(const DelayedTask& lhs, const DelayedTask& rhs) const noexcept {
       return lhs.execute_at > rhs.execute_at;
-    };
+    }
   };
 
  protected:
@@ -148,8 +148,11 @@ class executor_base : public coro::executor {
       return;
     }
     task.execute_at = detail::delayed_deadline(delay_ns);
+    const bool notify = delayed_task_queue_.empty() || task.execute_at < delayed_task_queue_.top().execute_at;
     delayed_task_queue_.push(std::move(task));
-    notify_waiters(false);
+    if (notify) {
+      notify_waiters(false);
+    }
   }
 
   // Reject new posts and timers, stop dequeuing, then notify runners.

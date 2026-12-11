@@ -1243,6 +1243,7 @@ void test_empty_queued_callbacks() {
   exec.post({});
   exec.post_delayed_ns({}, 0);
   exec.post([&] {
+    exec.dispatch({});
     completed = true;
     exec.stop();
   });
@@ -1254,6 +1255,65 @@ void test_empty_queued_callbacks() {
     }
   }
   ASSERT(completed);
+}
+
+void test_large_delayed_post_loop() {
+  executor_loop exec;
+  std::atomic<bool> started{false};
+  std::atomic<bool> max_called{false};
+  std::atomic<bool> wake_called{false};
+  exec.post_delayed_ns(
+      [&] {
+        max_called.store(true, std::memory_order_release);
+      },
+      std::numeric_limits<uint64_t>::max());
+  exec.post([&] {
+    started.store(true, std::memory_order_release);
+  });
+  std::thread worker([&] {
+    exec.run_loop();
+  });
+  while (!started.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
+  std::this_thread::sleep_for(20ms);
+  ASSERT(!max_called.load(std::memory_order_acquire));
+  exec.post([&] {
+    wake_called.store(true, std::memory_order_release);
+    exec.stop();
+  });
+  auto deadline = std::chrono::steady_clock::now() + 500ms;
+  while (!wake_called.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::yield();
+  }
+  exec.stop();
+  worker.join();
+  ASSERT(wake_called.load(std::memory_order_acquire));
+  ASSERT(!max_called.load(std::memory_order_acquire));
+}
+
+struct counting_notify_executor : executor_loop {
+  std::atomic<int> notify_count{0};
+
+ protected:
+  void notify_waiters(bool stopping) override {
+    if (!stopping) {
+      notify_count.fetch_add(1, std::memory_order_relaxed);
+    }
+    executor_loop::notify_waiters(stopping);
+  }
+};
+
+void test_later_delayed_post_skips_notify() {
+  counting_notify_executor exec;
+  exec.post_delayed_ns([] {}, 100000000);  // 100ms
+  int after_first = exec.notify_count.load(std::memory_order_relaxed);
+  exec.post_delayed_ns([] {}, 500000000);  // 500ms (later than top)
+  int after_later = exec.notify_count.load(std::memory_order_relaxed);
+  ASSERT(after_later == after_first);
+  exec.post_delayed_ns([] {}, 10000000);  // 10ms (earlier than top)
+  int after_earlier = exec.notify_count.load(std::memory_order_relaxed);
+  ASSERT(after_earlier == after_first + 1);
 }
 
 void test_loop_waits_when_empty(bool timed) {
@@ -1302,6 +1362,8 @@ int main() {
 #endif
   test_empty_queued_callbacks<executor_poll>();
   test_empty_queued_callbacks<executor_loop>();
+  test_large_delayed_post_loop();
+  test_later_delayed_post_skips_notify();
 #if defined(CORO_ENABLE_FRAME_CACHE) && !defined(CORO_DISABLE_EXCEPTION)
   test_frame_cache_prefers_exact_size();
   test_frame_cache_bound_and_reuse();
