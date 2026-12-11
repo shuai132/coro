@@ -22,16 +22,21 @@
 #include <asio.hpp>
 #include <cassert>
 #include <coroutine>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
+#ifndef CORO_DISABLE_EXCEPTION
+#include <stdexcept>
+#endif
 #include <type_traits>
 #include <utility>
 
 #include "../coro.hpp"
 #include "../executor.hpp"
 #include "coro/detail/deadline.hpp"
+#include "coro/detail/resume.hpp"
 
 namespace coro {
 
@@ -68,8 +73,9 @@ class asio_executor : public executor {
 
   void post_delayed_ns(std::function<void()> fn, uint64_t delay_ns) override {
     auto timer = std::make_shared<asio::steady_timer>(asio_exec_);
-    timer->expires_at(detail::delayed_deadline(delay_ns));
-    timer->async_wait([timer, fn = std::move(fn)](const asio::error_code& ec) mutable {
+    auto* raw_timer = timer.get();
+    raw_timer->expires_at(detail::delayed_deadline(delay_ns));
+    raw_timer->async_wait([timer = std::move(timer), fn = std::move(fn)](const asio::error_code& ec) mutable {
       timer = nullptr;
       if (!ec) {
         fn();
@@ -87,22 +93,40 @@ class asio_executor : public executor {
 
 namespace detail {
 
+inline asio_executor* require_asio_executor(executor* exec) {
+  assert(exec && "executor must be set");
+#if defined(__cpp_rtti) || defined(_CPPRTTI)
+  auto* asio_exec = dynamic_cast<asio_executor*>(exec);
+#else
+  auto* asio_exec = static_cast<asio_executor*>(exec);
+#endif
+  assert(asio_exec && "asio_executor required for await_asio");
+  if (!asio_exec) {
+#ifndef CORO_DISABLE_EXCEPTION
+    throw std::logic_error("asio_executor required for await_asio");
+#else
+    std::terminate();
+#endif
+  }
+  return asio_exec;
+}
+
 // use_awaitable initiates lazily, so the lock must cover async_wait's actual
 // initiation rather than only the creation of its returned awaitable.
 template <typename State>
-auto wait_coro_signal(std::shared_ptr<State> state, std::shared_ptr<asio::steady_timer> timer, asio::error_code& error) {
+auto wait_coro_signal(std::shared_ptr<State> state, asio::error_code& error) {
   auto token = asio::redirect_error(asio::use_awaitable, error);
   return asio::async_initiate<decltype(token), void(asio::error_code)>(
-      [state = std::move(state), timer = std::move(timer)](auto handler) {
+      [state = std::move(state)](auto handler) {
         std::lock_guard<std::mutex> lock(state->signal_mutex_);
-        timer->async_wait(std::move(handler));
+        state->signal_timer_.async_wait(std::move(handler));
       },
       token);
 }
 
 // Release the child's frame and moved-from result before making completion visible.
 template <typename T, typename STATE>
-async<void> complete_coro_signal(async<T> task, std::shared_ptr<STATE> state, std::shared_ptr<asio::steady_timer> timer) {
+async<void> complete_coro_signal(async<T> task, std::shared_ptr<STATE> state) {
 #ifndef CORO_DISABLE_EXCEPTION
   std::exception_ptr failure;
   try {
@@ -124,7 +148,7 @@ async<void> complete_coro_signal(async<T> task, std::shared_ptr<STATE> state, st
   state->exception = std::move(failure);
 #endif
   state->completed = true;
-  timer->expires_at(asio::steady_timer::time_point::min());
+  state->signal_timer_.expires_at(asio::steady_timer::time_point::min());
 }
 
 /// Awaiter for awaiting asio::awaitable<T> inside coro::async<T>
@@ -163,10 +187,7 @@ struct asio_awaitable_awaiter {
   template <typename Promise>
   void await_suspend(std::coroutine_handle<Promise> handle) {
     auto* exec = handle.promise().executor_;
-    assert(exec && "executor must be set");
-
-    auto* asio_exec = dynamic_cast<asio_executor*>(exec);
-    assert(asio_exec && "asio_executor required for await_asio");
+    auto* asio_exec = require_asio_executor(exec);
     auto state = state_;  // Copy shared_ptr for the lambda
 
     // Spawn the asio awaitable and resume when complete
@@ -177,9 +198,7 @@ struct asio_awaitable_awaiter {
       }
 #endif
       // Preserve the executor's strand and retain completion across io_context stop/restart.
-      exec->post([handle]() {
-        handle.resume();
-      });
+      detail::post_resume_via(exec, handle);
     });
   }
 
@@ -235,10 +254,7 @@ struct asio_awaitable_awaiter<void> {
   template <typename Promise>
   void await_suspend(std::coroutine_handle<Promise> handle) {
     auto* exec = handle.promise().executor_;
-    assert(exec && "executor must be set");
-
-    auto* asio_exec = dynamic_cast<asio_executor*>(exec);
-    assert(asio_exec && "asio_executor required for await_asio");
+    auto* asio_exec = require_asio_executor(exec);
 #ifndef CORO_DISABLE_EXCEPTION
     auto state = state_;  // Copy shared_ptr for the lambda
 
@@ -247,15 +263,11 @@ struct asio_awaitable_awaiter<void> {
         state->exception = std::move(ep);
       }
       // Preserve the executor's strand and retain completion across io_context stop/restart.
-      exec->post([handle]() {
-        handle.resume();
-      });
+      detail::post_resume_via(exec, handle);
     });
 #else
     asio::co_spawn(asio_exec->get_asio_executor(), std::move(asio_awaitable_), [handle, exec](auto) {
-      exec->post([handle]() {
-        handle.resume();
-      });
+      detail::post_resume_via(exec, handle);
     });
 #endif
   }
@@ -266,6 +278,33 @@ struct asio_awaitable_awaiter<void> {
       std::rethrow_exception(error);
     }
 #endif
+  }
+};
+
+template <typename T>
+struct await_coro_state : asio_executor {
+  std::mutex signal_mutex_;
+  asio::steady_timer signal_timer_;
+  std::optional<T> result;
+  bool completed = false;
+#ifndef CORO_DISABLE_EXCEPTION
+  std::exception_ptr exception;
+#endif
+  explicit await_coro_state(asio::any_io_executor exec) : asio_executor(std::move(exec)), signal_timer_(get_asio_executor()) {
+    signal_timer_.expires_at(asio::steady_timer::time_point::max());
+  }
+};
+
+template <>
+struct await_coro_state<void> : asio_executor {
+  std::mutex signal_mutex_;
+  asio::steady_timer signal_timer_;
+  bool completed = false;
+#ifndef CORO_DISABLE_EXCEPTION
+  std::exception_ptr exception;
+#endif
+  explicit await_coro_state(asio::any_io_executor exec) : asio_executor(std::move(exec)), signal_timer_(get_asio_executor()) {
+    signal_timer_.expires_at(asio::steady_timer::time_point::max());
   }
 };
 
@@ -284,83 +323,37 @@ template <typename T>
 template <typename T>
 [[nodiscard]] asio::awaitable<T> await_coro(async<T> aw) {
   auto executor = co_await asio::this_coro::executor;
+  auto st = std::make_shared<detail::await_coro_state<T>>(std::move(executor));
 
-  // Use a shared state to communicate between callbacks
-  // Also stores asio_executor to keep it alive during coro execution
-  struct state : asio_executor {
-    std::mutex signal_mutex_;
-    std::optional<T> result;
-    bool completed = false;
-#ifndef CORO_DISABLE_EXCEPTION
-    std::exception_ptr exception;
-#endif
-    explicit state(asio::any_io_executor exec) : asio_executor(std::move(exec)) {}
-  };
-  auto st = std::make_shared<state>(std::move(executor));
-
-  // Create a deferred timer that we'll use to signal completion
-  auto signal_timer = std::make_shared<asio::steady_timer>(st->get_asio_executor());
-  signal_timer->expires_at(asio::steady_timer::time_point::max());
-
-  detail::complete_coro_signal(std::move(aw), st, signal_timer).detach(*st);
+  detail::complete_coro_signal(std::move(aw), st).detach(*st);
 
   // Expiry persists even if completion happened before async_wait was registered.
-  // Wait for the completion signal
   asio::error_code ec;
-  co_await detail::wait_coro_signal(st, signal_timer, ec);
+  co_await detail::wait_coro_signal(st, ec);
   {
     std::lock_guard<std::mutex> lock(st->signal_mutex_);
-#ifndef CORO_DISABLE_EXCEPTION
     if (!st->completed) {
+#ifndef CORO_DISABLE_EXCEPTION
       throw asio::system_error(ec);
+#else
+      std::terminate();
+#endif
     }
+#ifndef CORO_DISABLE_EXCEPTION
     if (auto error = std::exchange(st->exception, {})) {
       std::rethrow_exception(error);
     }
 #endif
   }
-  struct result_cleanup {
-    std::optional<T>& result_;
-    ~result_cleanup() {
-      result_.reset();
-    }
-  } cleanup{st->result};
-  co_return std::move(st->result.value());
-}
-
-/// Specialization for void
-template <>
-[[nodiscard]] inline asio::awaitable<void> await_coro(async<void> aw) {
-  auto executor = co_await asio::this_coro::executor;
-
-  // Create a deferred timer that we'll use to signal completion
-  auto signal_timer = std::make_shared<asio::steady_timer>(executor);
-  signal_timer->expires_at(asio::steady_timer::time_point::max());
-
-  struct state : asio_executor {
-    std::mutex signal_mutex_;
-    bool completed = false;
-#ifndef CORO_DISABLE_EXCEPTION
-    std::exception_ptr exception;
-#endif
-    explicit state(asio::any_io_executor exec) : asio_executor(std::move(exec)) {}
-  };
-  auto st = std::make_shared<state>(std::move(executor));
-
-  detail::complete_coro_signal(std::move(aw), st, signal_timer).detach(*st);
-
-  // Expiry persists even if completion happened before async_wait was registered.
-  asio::error_code ec;
-  co_await detail::wait_coro_signal(st, signal_timer, ec);
-  std::lock_guard<std::mutex> lock(st->signal_mutex_);
-#ifndef CORO_DISABLE_EXCEPTION
-  if (!st->completed) {
-    throw asio::system_error(ec);
+  if constexpr (!std::is_void_v<T>) {
+    struct result_cleanup {
+      std::optional<T>& result_;
+      ~result_cleanup() {
+        result_.reset();
+      }
+    } cleanup{st->result};
+    co_return std::move(st->result.value());
   }
-  if (auto error = std::exchange(st->exception, {})) {
-    std::rethrow_exception(error);
-  }
-#endif
 }
 
 }  // namespace coro
