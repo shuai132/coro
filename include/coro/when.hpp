@@ -392,58 +392,27 @@ struct when_all_vector_state {
 #ifndef CORO_DISABLE_EXCEPTION
   std::exception_ptr exception;
 #endif
-  bool completed = false;
 
-  void finish_one(std::coroutine_handle<>& h, executor*& exec) {
-    if (++completed_count == total_count) {
-      completed = true;
-      h = parent_handle;
-      exec = parent_exec;
-      parent_handle = {};
+  void finish_one_locked(std::unique_lock<when_mutex>& lock) {
+    if (++completed_count == total_count && parent_handle) {
+      auto h = std::exchange(parent_handle, {});
+      lock.unlock();
+      resume_via(parent_exec, h);
     }
   }
 
-  template <typename U = T>
-    requires(!std::is_void_v<U>)
-  void set_value(size_t index, U&& val) {
-    results[index].emplace(std::forward<U>(val));
-    std::coroutine_handle<> h{};
-    executor* exec = nullptr;
-    {
-      std::lock_guard<when_mutex> lock(mtx);
-      finish_one(h, exec);
-    }
-    if (h) {
-      resume_via(exec, h);
-    }
-  }
-
-  void set_void() {
-    std::coroutine_handle<> h{};
-    executor* exec = nullptr;
-    {
-      std::lock_guard<when_mutex> lock(mtx);
-      finish_one(h, exec);
-    }
-    if (h) {
-      resume_via(exec, h);
-    }
+  void finish_one() {
+    std::unique_lock<when_mutex> lock(mtx);
+    finish_one_locked(lock);
   }
 
 #ifndef CORO_DISABLE_EXCEPTION
   void set_exception(std::exception_ptr ex) {
-    std::coroutine_handle<> h{};
-    executor* exec = nullptr;
-    {
-      std::lock_guard<when_mutex> lock(mtx);
-      if (!exception) {
-        exception = std::move(ex);
-      }
-      finish_one(h, exec);
+    std::unique_lock<when_mutex> lock(mtx);
+    if (!exception) {
+      exception = std::move(ex);
     }
-    if (h) {
-      resume_via(exec, h);
-    }
+    finish_one_locked(lock);
   }
 #endif
 };
@@ -456,11 +425,11 @@ awaitable<void> when_all_vector_task(size_t index, awaitable<T> task, shared_ptr
 #endif
     if constexpr (std::is_void_v<T>) {
       co_await std::move(task);
-      state->set_void();
     } else {
-      auto result = co_await std::move(task);
-      state->set_value(index, std::move(result));
+      // Each child owns one slot. Construct the value outside the state lock.
+      state->results[index].emplace(co_await std::move(task));
     }
+    state->finish_one();
 #ifndef CORO_DISABLE_EXCEPTION
   } catch (...) {
     failure = std::current_exception();
@@ -479,13 +448,13 @@ struct when_all_vector_awaiter {
 
   bool await_ready() const noexcept {
     std::lock_guard<when_mutex> lock(state->mtx);
-    return state->completed;
+    return state->completed_count == state->total_count;
   }
 
   template <typename Promise>
   bool await_suspend(std::coroutine_handle<Promise> h) noexcept {
     std::lock_guard<when_mutex> lock(state->mtx);
-    if (state->completed) {
+    if (state->completed_count == state->total_count) {
       return false;
     }
     state->parent_handle = h;
@@ -767,65 +736,36 @@ struct when_any_result_impl_selector<false, Ts...> {
 template <typename... Ts>
 struct when_any_result : when_any_result_impl_selector<all_void<Ts...>::value, Ts...>::type {};
 
-// Awaiter for waiting any task to complete (with values)
-template <typename State, typename ResultType, bool AllVoid>
-struct when_any_awaiter_impl {
-  shared_ptr<State> state_;
-
-  bool await_ready() const noexcept {
-    return state_->completed.load(std::memory_order_acquire);
-  }
-
-  bool await_suspend(std::coroutine_handle<> h) {
-    std::lock_guard<when_mutex> lock(state_->mtx);
-    state_->parent_handle = h;
-    // Completion writes happen under state_->mtx, which already provides acquire-release synchronization.
-    return !state_->completed.load(std::memory_order_relaxed);
-  }
-
-  ResultType await_resume() {
-    typename State::result_cleanup cleanup{state_.get()};
-#ifndef CORO_DISABLE_EXCEPTION
-    if (auto error = std::exchange(state_->exception, {})) {
-      std::rethrow_exception(error);
-    }
-#endif
-    return ResultType{state_->completed_index, std::move(state_->result)};
-  }
-};
-
-// Awaiter for waiting any task to complete (all void)
-template <typename State, typename ResultType>
-struct when_any_awaiter_impl<State, ResultType, true> {
-  shared_ptr<State> state_;
-
-  bool await_ready() const noexcept {
-    return state_->completed.load(std::memory_order_acquire);
-  }
-
-  bool await_suspend(std::coroutine_handle<> h) {
-    std::lock_guard<when_mutex> lock(state_->mtx);
-    state_->parent_handle = h;
-    // Completion writes happen under state_->mtx, which already provides acquire-release synchronization.
-    return !state_->completed.load(std::memory_order_relaxed);
-  }
-
-  ResultType await_resume() {
-#ifndef CORO_DISABLE_EXCEPTION
-    if (auto error = std::exchange(state_->exception, {})) {
-      std::rethrow_exception(error);
-    }
-#endif
-    return ResultType{state_->completed_index};
-  }
-};
-
 template <typename State, typename ResultType, typename... Ts>
-struct when_any_awaiter : when_any_awaiter_impl<State, ResultType, all_void<Ts...>::value> {
-  using base = when_any_awaiter_impl<State, ResultType, all_void<Ts...>::value>;
-  using base::state_;
+struct when_any_awaiter {
+  shared_ptr<State> state_;
 
-  explicit when_any_awaiter(shared_ptr<State> state) : base{std::move(state)} {}
+  bool await_ready() const noexcept {
+    return state_->completed.load(std::memory_order_acquire);
+  }
+
+  bool await_suspend(std::coroutine_handle<> h) {
+    std::lock_guard<when_mutex> lock(state_->mtx);
+    if (state_->completed.load(std::memory_order_relaxed)) {
+      return false;
+    }
+    state_->parent_handle = h;
+    return true;
+  }
+
+  ResultType await_resume() {
+#ifndef CORO_DISABLE_EXCEPTION
+    if (auto error = std::exchange(state_->exception, {})) {
+      std::rethrow_exception(error);
+    }
+#endif
+    if constexpr (all_void<Ts...>::value) {
+      return ResultType{state_->completed_index};
+    } else {
+      typename State::result_cleanup cleanup{state_.get()};
+      return ResultType{state_->completed_index, std::move(state_->result)};
+    }
+  }
 };
 
 // Helper for expanding parameter pack
