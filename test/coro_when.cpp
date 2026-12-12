@@ -561,6 +561,46 @@ void test_when_any_reentrant_completion() {
   }
 }
 
+// Moving the winner into shared storage can synchronously finish a sibling.
+struct reentrant_vector_value {
+  std::function<void()> on_move;
+
+  explicit reentrant_vector_value(std::function<void()> action = {}) : on_move(std::move(action)) {}
+  reentrant_vector_value(reentrant_vector_value&& other) {
+    if (other.on_move) {
+      other.on_move();
+    }
+  }
+};
+
+void test_when_any_vector_reentrancy([[maybe_unused]] bool fail) {
+  auto state = detail::make_shared<detail::when_any_vector_state<reentrant_vector_value>>();
+  detail::when_any_vector_awaiter<reentrant_vector_value> waiter{state};
+  auto finish_sibling = [&] {
+    state->set_value(1, reentrant_vector_value{});
+    ASSERT(!waiter.await_ready());
+#ifndef CORO_DISABLE_EXCEPTION
+    if (fail) {
+      throw std::runtime_error("moving winner");
+    }
+#endif
+  };
+  state->set_value(0, reentrant_vector_value{finish_sibling});
+  ASSERT(waiter.await_ready());
+#ifndef CORO_DISABLE_EXCEPTION
+  if (fail) {
+    try {
+      (void)waiter.await_resume();
+      ASSERT(false);
+    } catch (const std::runtime_error& error) {
+      ASSERT(std::string_view(error.what()) == "moving winner");
+    }
+    return;
+  }
+#endif
+  ASSERT(waiter.await_resume().first == 0);
+}
+
 // Hold the winning result's move constructor open while the parent checks readiness.
 #ifndef CORO_SINGLE_THREAD
 struct publication_value {
@@ -1345,6 +1385,10 @@ int main() {
   test_nested_when<true, void>();
   test_nested_when<true, int>();
   test_when_all_reentrant_completion();
+  test_when_any_vector_reentrancy(false);
+#ifndef CORO_DISABLE_EXCEPTION
+  test_when_any_vector_reentrancy(true);
+#endif
   test_when_any_reentrant_completion();
 #ifndef CORO_SINGLE_THREAD
   test_when_any_result_publication();

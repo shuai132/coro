@@ -887,7 +887,8 @@ struct when_any_vector_state {
 
   size_t winning_index = 0;
   storage_type result{};
-  when_flag completed{false};
+  enum class phase : unsigned char { pending, claimed, completed };
+  atomic<phase> status{phase::pending};
   std::coroutine_handle<> parent_handle{};
   executor* parent_exec = nullptr;
 #ifdef CORO_DEBUG_ASYNC_STACK
@@ -898,64 +899,58 @@ struct when_any_vector_state {
   std::exception_ptr exception;
 #endif
 
-  void take_parent_locked(std::coroutine_handle<>& h, executor*& exec) noexcept {
-    h = parent_handle;
-    exec = parent_exec;
-    parent_handle = {};
+  // Reserve the winner before moving user data, which may complete another
+  // branch inline. Only the final release store publishes the result.
+  bool try_claim() noexcept {
+    auto expected = phase::pending;
+    return status.compare_exchange_strong(expected, phase::claimed, std::memory_order_relaxed);
+  }
+
+  bool ready() const noexcept {
+    return status.load(std::memory_order_acquire) == phase::completed;
+  }
+
+  void publish_completion() {
+    std::unique_lock<when_mutex> lock(mtx);
+    status.store(phase::completed, std::memory_order_release);
+    if (parent_handle) {
+      auto h = std::exchange(parent_handle, {});
+      lock.unlock();
+      resume_via(parent_exec, h);
+    }
   }
 
   template <typename U = T>
     requires(!std::is_void_v<U>)
   void set_value(size_t index, U&& val) {
-    std::coroutine_handle<> h{};
-    executor* exec = nullptr;
-    {
-      std::lock_guard<when_mutex> lock(mtx);
-      if (completed.load(std::memory_order_relaxed)) {
-        return;
-      }
-      winning_index = index;
+    if (!try_claim()) {
+      return;
+    }
+    winning_index = index;
+#ifndef CORO_DISABLE_EXCEPTION
+    try {
+#endif
       result.emplace(std::forward<U>(val));
-      completed.store(true, std::memory_order_release);
-      take_parent_locked(h, exec);
+#ifndef CORO_DISABLE_EXCEPTION
+    } catch (...) {
+      exception = std::current_exception();
     }
-    if (h) {
-      resume_via(exec, h);
-    }
+#endif
+    publish_completion();
   }
 
   void set_void(size_t index) {
-    std::coroutine_handle<> h{};
-    executor* exec = nullptr;
-    {
-      std::lock_guard<when_mutex> lock(mtx);
-      if (completed.load(std::memory_order_relaxed)) {
-        return;
-      }
+    if (try_claim()) {
       winning_index = index;
-      completed.store(true, std::memory_order_release);
-      take_parent_locked(h, exec);
-    }
-    if (h) {
-      resume_via(exec, h);
+      publish_completion();
     }
   }
 
 #ifndef CORO_DISABLE_EXCEPTION
   void set_exception(std::exception_ptr ex) {
-    std::coroutine_handle<> h{};
-    executor* exec = nullptr;
-    {
-      std::lock_guard<when_mutex> lock(mtx);
-      if (completed.load(std::memory_order_relaxed)) {
-        return;
-      }
+    if (try_claim()) {
       exception = std::move(ex);
-      completed.store(true, std::memory_order_release);
-      take_parent_locked(h, exec);
-    }
-    if (h) {
-      resume_via(exec, h);
+      publish_completion();
     }
   }
 #endif
@@ -991,13 +986,13 @@ struct when_any_vector_awaiter {
   shared_ptr<when_any_vector_state<T>> state;
 
   bool await_ready() const noexcept {
-    return state->completed.load(std::memory_order_acquire);
+    return state->ready();
   }
 
   template <typename Promise>
   bool await_suspend(std::coroutine_handle<Promise> h) noexcept {
     std::lock_guard<when_mutex> lock(state->mtx);
-    if (state->completed.load(std::memory_order_relaxed)) {
+    if (state->ready()) {
       return false;
     }
     state->parent_handle = h;
