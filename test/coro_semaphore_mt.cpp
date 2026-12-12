@@ -23,8 +23,7 @@ void run_mt_workers(int thread_count, int tasks_per_thread, TASK_FACTORY&& make_
     threads.emplace_back([&, i] {
       auto& executor = executors[static_cast<size_t>(i)];
       for (int j = 0; j < tasks_per_thread; ++j) {
-        int task_id = i * tasks_per_thread + j;
-        make_task(task_id).detach(executor, [&] {
+        make_task().detach(executor, [&] {
           if (completed.fetch_add(1, std::memory_order_acq_rel) + 1 == total_tasks) {
             for (auto& exec : executors) {
               exec.stop();
@@ -100,7 +99,7 @@ void run_resource_pool_test() {
 
   constexpr int THREAD_COUNT = 8;
   constexpr int TASKS_PER_THREAD = 8;
-  run_mt_workers(THREAD_COUNT, TASKS_PER_THREAD, [&](int) {
+  run_mt_workers(THREAD_COUNT, TASKS_PER_THREAD, [&] {
     return semaphore_mt_resource_pool_worker(sem, max_concurrent, current_using, total_runs);
   });
 
@@ -155,7 +154,7 @@ void run_binary_semaphore_test() {
 
   constexpr int THREAD_COUNT = 8;
   constexpr int ITERATIONS = 15;
-  run_mt_workers(THREAD_COUNT, 1, [&](int) {
+  run_mt_workers(THREAD_COUNT, 1, [&] {
     return semaphore_mt_binary_worker(sem, active, max_concurrent, total_ops, ITERATIONS);
   });
 

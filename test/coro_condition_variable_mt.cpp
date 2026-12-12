@@ -24,7 +24,7 @@ void wait_for_count(const std::atomic<int>& count, int expected) {
 }
 
 // Test concurrent notify_one from multiple threads
-void test_concurrent_notify(std::chrono::milliseconds startup_delay = 0ms) {
+void test_concurrent_notify() {
   LOG("=== Testing concurrent notify_one ===");
 
   coro::mutex mtx;
@@ -65,8 +65,7 @@ void test_concurrent_notify(std::chrono::milliseconds startup_delay = 0ms) {
     waiter(mtx, cv, *exec_ptr, waiting_count, wakeup_count, i).detach(*exec_ptr);
 
     // Each executor runs in its own thread
-    threads.emplace_back([exec_ptr, delay = i == num_waiters - 1 ? startup_delay : 0ms]() {
-      std::this_thread::sleep_for(delay);
+    threads.emplace_back([exec_ptr] {
       exec_ptr->run_loop();
     });
 
@@ -117,7 +116,7 @@ void test_concurrent_notify(std::chrono::milliseconds startup_delay = 0ms) {
 }
 
 // Test concurrent wait from multiple threads
-void test_concurrent_wait(std::chrono::milliseconds startup_delay = 0ms) {
+void test_concurrent_wait() {
   LOG("=== Testing concurrent wait ===");
 
   coro::mutex mtx;  // Shared mutex (like Go's sync.Cond)
@@ -157,8 +156,7 @@ void test_concurrent_wait(std::chrono::milliseconds startup_delay = 0ms) {
       waiter(mtx, cv, *exec_ptr, waiting_count, ready_count, unique_id).detach(*exec_ptr);
     }
 
-    threads.emplace_back([exec_ptr, delay = tid == num_threads - 1 ? startup_delay : 0ms]() {
-      std::this_thread::sleep_for(delay);
+    threads.emplace_back([exec_ptr] {
       exec_ptr->run_loop();
     });
 

@@ -943,8 +943,6 @@ async<void> test_buffered_channel() {
 
   auto tracked_consumer = [](channel<int>& ch, event_st& blocked_evt, bool& blocked, bool& unblocked, bool& completed) -> async<void> {
     co_await blocked_evt;
-    // Yield once so producer has entered ch.send(3) and suspended.
-    co_await sleep(0ms);
     ASSERT(blocked);
     ASSERT(!unblocked);
 
