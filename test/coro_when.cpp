@@ -11,6 +11,7 @@
 #include <thread>
 #include <tuple>
 #include <type_traits>
+#include <vector>
 
 #include "assert_def.h"
 #include "atomic_state.hpp"
@@ -289,23 +290,32 @@ template <bool ANY>
 async<void> await_rejected_when_launch(rejected_when_executor& executor, bool& completed) {
   auto frame_token = std::make_shared<int>(42);
   bool started = false;
-  bool caught = false;
-  executor.reject_next_post = true;
-  try {
-    if constexpr (ANY) {
-      co_await when_any(when_launch_probe(started, frame_token));
-    } else {
-      co_await when_all(when_launch_probe(started, frame_token));
+  for (bool use_vector : {false, true}) {
+    executor.reject_next_post = true;
+    try {
+      if (use_vector) {
+        std::vector<async<int>> tasks;
+        tasks.push_back(when_launch_probe(started, frame_token));
+        if constexpr (ANY) {
+          co_await when_any(std::move(tasks));
+        } else {
+          co_await when_all(std::move(tasks));
+        }
+      } else if constexpr (ANY) {
+        co_await when_any(when_launch_probe(started, frame_token));
+      } else {
+        co_await when_all(when_launch_probe(started, frame_token));
+      }
+      ASSERT(false);
+    } catch (const std::bad_alloc&) {
     }
-  } catch (const std::bad_alloc&) {
-    caught = true;
+    ASSERT(!started);
+    ASSERT(frame_token.use_count() == 1);
   }
-  ASSERT(caught);
-  ASSERT(!started);
-  ASSERT(frame_token.use_count() == 1);
   // An empty combiner has no children to schedule.
   executor.reject_next_post = true;
   co_await when_all();
+  co_await when_all(std::vector<async<int>>{});
   ASSERT(executor.reject_next_post);
   executor.reject_next_post = false;
   completed = true;

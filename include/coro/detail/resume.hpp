@@ -1,37 +1,54 @@
 #pragma once
 
 #include <coroutine>
+#include <exception>
 
 #include "coro/executor.hpp"
 
 namespace coro::detail {
-
-inline void resume_handle(std::coroutine_handle<> handle) {
-  handle.resume();
-}
 
 // A trivial target lets built-in queues retain a continuation without owning a user callback.
 struct resume_task {
   std::coroutine_handle<> handle_;
 
   void operator()() const {
-    resume_handle(handle_);
+    handle_.resume();
   }
 };
 
-inline void resume_via(executor* exec, std::coroutine_handle<> handle) {
+// GCC 16 on macOS can unwind past an inlined noexcept boundary at -O2.
+// Catch explicitly so a committed task can never look like a rejected launch.
+inline void invoke_or_terminate(auto fn) noexcept {
+#ifndef CORO_DISABLE_EXCEPTION
+  try {
+    fn();
+  } catch (...) {
+    std::terminate();
+  }
+#else
+  fn();
+#endif
+}
+
+// Only for irreversible handoffs. Submit once and let the executor decide
+// whether to retry. Launches that can still unwind use the executor directly.
+inline void resume_via(executor* exec, std::coroutine_handle<> handle) noexcept {
   if (exec) {
-    exec->dispatch(resume_task{handle});
+    invoke_or_terminate([&] {
+      exec->dispatch(resume_task{handle});
+    });
   } else {
-    resume_handle(handle);
+    handle.resume();
   }
 }
 
-inline void post_resume_via(executor* exec, std::coroutine_handle<> handle) {
+inline void post_resume_via(executor* exec, std::coroutine_handle<> handle) noexcept {
   if (exec) {
-    exec->post(resume_task{handle});
+    invoke_or_terminate([&] {
+      exec->post(resume_task{handle});
+    });
   } else {
-    resume_handle(handle);
+    handle.resume();
   }
 }
 

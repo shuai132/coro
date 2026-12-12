@@ -208,9 +208,9 @@ awaitable<void> when_all_task(awaitable<T> task, shared_ptr<State> state) {
 #endif
 }
 
-// Awaiter for getting executor
+// Schedule the initial launch for nonempty when_all and when_any calls.
 template <typename State>
-struct when_all_init_state_awaiter {
+struct when_init_state_awaiter {
   State* state_;
 
   bool await_ready() const noexcept {
@@ -224,9 +224,10 @@ struct when_all_init_state_awaiter {
 #ifdef CORO_DEBUG_ASYNC_STACK
     state_->debug_parent_id_ = h.promise().debug_node_.id_;
 #endif
-    if (state_->parent_exec && state_->total_count != 0) {
+    if (state_->parent_exec) {
       // Queue the launch so nested combiners cannot recursively dispatch their children.
-      detail::post_resume_via(state_->parent_exec, h);
+      // A rejected launch can still propagate through await_suspend.
+      state_->parent_exec->post(resume_task{h});
       return true;
     }
     return false;
@@ -311,7 +312,7 @@ awaitable<when_all_result_type_t<awaitable_result_t<Awaitables>...>> when_all_im
     auto state = make_shared<state_type>();
 
     // Init state from current coroutine context
-    co_await when_all_init_state_awaiter<state_type>{state.get()};
+    co_await when_init_state_awaiter<state_type>{state.get()};
 
     // Launch all tasks
 #ifndef CORO_DISABLE_EXCEPTION
@@ -516,7 +517,7 @@ awaitable<std::conditional_t<std::is_void_v<T>, void, std::vector<T>>> when_all_
   }
 
   auto state = make_shared<when_all_vector_state<T>>(awaitables.size());
-  co_await when_all_init_state_awaiter<when_all_vector_state<T>>{state.get()};
+  co_await when_init_state_awaiter<when_all_vector_state<T>>{state.get()};
 
 #ifndef CORO_DISABLE_EXCEPTION
   size_t launched_count = 0;
@@ -762,33 +763,6 @@ struct when_any_result_impl_selector<false, Ts...> {
 template <typename... Ts>
 struct when_any_result : when_any_result_impl_selector<all_void<Ts...>::value, Ts...>::type {};
 
-// Awaiter for getting executor in when_any
-template <typename State>
-struct when_any_init_state_awaiter {
-  State* state_;
-
-  bool await_ready() const noexcept {
-    return false;
-  }
-
-  template <typename Promise>
-  bool await_suspend(std::coroutine_handle<Promise> h) {
-    // State is still private: initialize before posting the launch or starting any children.
-    state_->parent_exec = h.promise().executor_;
-#ifdef CORO_DEBUG_ASYNC_STACK
-    state_->debug_parent_id_ = h.promise().debug_node_.id_;
-#endif
-    if (state_->parent_exec) {
-      // Queue the launch so nested combiners cannot recursively dispatch their children.
-      detail::post_resume_via(state_->parent_exec, h);
-      return true;
-    }
-    return false;
-  }
-
-  void await_resume() noexcept {}
-};
-
 // Awaiter for waiting any task to complete (with values)
 template <typename State, typename ResultType, bool AllVoid>
 struct when_any_awaiter_impl {
@@ -858,7 +832,7 @@ awaitable<when_any_result<awaitable_result_t<Awaitables>...>> when_any_impl(std:
   auto state = make_shared<state_type>();
 
   // Init state from current coroutine context
-  co_await when_any_init_state_awaiter<state_type>{state.get()};
+  co_await when_init_state_awaiter<state_type>{state.get()};
 
   // Launch all tasks
 #ifndef CORO_DISABLE_EXCEPTION
@@ -1045,7 +1019,7 @@ template <typename T>
 awaitable<std::conditional_t<std::is_void_v<T>, size_t, std::pair<size_t, T>>> when_any_vector_impl(std::vector<awaitable<T>> awaitables) {
   assert(!awaitables.empty() && "when_any requires at least one awaitable");
   auto state = make_shared<when_any_vector_state<T>>();
-  co_await when_any_init_state_awaiter<when_any_vector_state<T>>{state.get()};
+  co_await when_init_state_awaiter<when_any_vector_state<T>>{state.get()};
 
 #ifndef CORO_DISABLE_EXCEPTION
   std::exception_ptr launch_failure;

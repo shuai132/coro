@@ -4,7 +4,6 @@
 #include <chrono>
 #include <coroutine>
 #include <cstdint>
-#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -40,7 +39,7 @@ class executor_base : public coro::executor {
 
     void operator()() {
       if (handle_) {
-        detail::resume_handle(handle_);
+        handle_.resume();
       } else {
         (*callback_)();
       }
@@ -81,18 +80,11 @@ class executor_base : public coro::executor {
   virtual void notify_waiters([[maybe_unused]] bool stopping) {}
 
  private:
-  // Once accepted, a task must never look rejected to a caller that may retry it.
   // Keep the virtual signature compatible with existing overrides.
   void notify_after_enqueue() noexcept {
-#ifndef CORO_DISABLE_EXCEPTION
-    try {
+    detail::invoke_or_terminate([this] {
       notify_waiters(false);
-    } catch (...) {
-      std::terminate();
-    }
-#else
-    notify_waiters(false);
-#endif
+    });
   }
 
  protected:

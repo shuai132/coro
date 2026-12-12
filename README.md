@@ -450,6 +450,11 @@ If `post()` throws, the executor must neither run nor retain the callback. Built
 `notify_waiters(false)` under the queue lock after insertion. Overrides must not throw. An exception
 escaping this notification terminates the process because the queue already owns the task.
 
+Once a waiter has been removed or a completion published, coro cannot roll back the handoff.
+It calls the bound executor's `post()` or `dispatch()` once. If that call throws, coro terminates.
+Any retry belongs inside the executor. This does not change how task launches report errors or how
+`stop()` discards work without throwing.
+
 ## Thread Safety Contract
 
 Prefer one fixed thread per executor, with external threads submitting work, balancing performance and ease of reasoning.

@@ -3,11 +3,16 @@
 void test_leak_log(const char*, ...) noexcept;
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <exception>
 #include <functional>
 #include <future>
 #include <limits>
+#include <mutex>
 #include <new>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
@@ -16,11 +21,16 @@ void test_leak_log(const char*, ...) noexcept;
 #include <vector>
 
 #include "assert_def.h"
+#include "coro/channel.hpp"
+#include "coro/condition_variable.hpp"
 #include "coro/coro.hpp"
 #include "coro/event.hpp"
 #include "coro/executor_loop.hpp"
 #include "coro/executor_poll.hpp"
+#include "coro/mutex.hpp"
+#include "coro/semaphore.hpp"
 #include "coro/time.hpp"
+#include "coro/wait_group.hpp"
 #include "coro/when.hpp"
 #include "log.h"
 #include "retained_child.hpp"
@@ -791,7 +801,220 @@ void test_aligned_promise() {
 }
 #endif
 
-int main() {
+// The throwing cases run in separate processes. Only termination on the first
+// rejected submission is a pass. Propagation, retry and inline fallback all fail.
+struct handoff_executor : executor_poll {
+  bool reject = false;
+  int posts = 0;
+
+  void check_submission() const {
+#ifndef CORO_DISABLE_EXCEPTION
+    if (!reject) {
+      return;
+    }
+    static bool attempted = false;
+    if (std::exchange(attempted, true)) {
+      std::_Exit(2);
+    }
+    std::set_terminate([] {
+      std::_Exit(std::current_exception() ? 0 : 1);
+    });
+    throw std::bad_alloc{};
+#endif
+  }
+
+  void post(std::function<void()> fn) override {
+    ++posts;
+    check_submission();
+    executor_poll::post(std::move(fn));
+  }
+
+  void dispatch(std::function<void()> fn) override {
+    check_submission();
+    executor_poll::dispatch(std::move(fn));
+  }
+
+  void post_delayed_ns(std::function<void()>, std::uint64_t) override {
+    ASSERT(false && "handoffs must not depend on timer support");
+  }
+};
+
+template <typename AWAITER>
+async<void> check_waiter_result(AWAITER op) {
+  co_await op;
+}
+
+template <typename AWAITER, typename EXPECTED>
+async<void> check_waiter_result(AWAITER op, EXPECTED expected) {
+  ASSERT((co_await op) == expected);
+}
+
+void check_immediate(async<void> task) {
+  task.current_coro_handle_.resume();
+  ASSERT(task.await_ready());
+  task.await_resume();
+}
+
+template <typename MUTEX>
+void test_waiter_posts(std::string_view reject = {}) {
+  auto check = [&](std::string_view name, async<void> first, async<void> second, auto notify) {
+    handoff_executor exec;
+    executor_poll other;
+    auto a = first.bind_executor(exec);
+    auto b = second.bind_executor(other);
+    a.current_coro_handle_.resume();
+    b.current_coro_handle_.resume();
+    ASSERT(!a.await_ready() && !b.await_ready());
+    exec.reject = reject == name;
+    notify();
+    ASSERT(exec.posts == 1);
+    ASSERT(!a.await_ready() && !b.await_ready());
+    ASSERT(other.poll_one() == 1 && b.await_ready() && !a.await_ready());
+    ASSERT(exec.poll_one() == 1 && a.await_ready());
+    ASSERT(other.poll_one() == 0 && exec.poll_one() == 0);
+    a.await_resume();
+    b.await_resume();
+  };
+
+  event_t<MUTEX> evt;
+  check("event", check_waiter_result(evt.wait()), check_waiter_result(evt.wait()), [&] {
+    evt.set();
+    evt.set();
+  });
+
+  wait_group_t<MUTEX> group;
+  group.add(1);
+  check("group", check_waiter_result(group.wait()), check_waiter_result(group.wait()), [&] {
+    group.done();
+  });
+  ASSERT(group.get_count() == 0);
+
+  counting_semaphore_t<MUTEX> sem(0);
+  check("semaphore", check_waiter_result(sem.acquire(2)), check_waiter_result(sem.acquire()), [&] {
+    sem.release(3);
+  });
+  ASSERT(sem.available() == 0);
+
+  condition_variable_t<MUTEX> cv;
+  dummy_mutex lock;
+  check("notify_all", check_waiter_result(cv.wait(lock)), check_waiter_result(cv.wait(lock)), [&] {
+    cv.notify_all();
+  });
+
+  check("notify_one", check_waiter_result(cv.wait(lock)), check_waiter_result(cv.wait(lock)), [&] {
+    cv.notify_one();
+    cv.notify_one();
+  });
+
+  channel<int, MUTEX> senders;
+  check("close_send", check_waiter_result(senders.send(1), false), check_waiter_result(senders.send(2), false), [&] {
+    senders.close();
+  });
+  channel<int, MUTEX> receivers;
+  check("close_recv", check_waiter_result(receivers.recv(), std::nullopt), check_waiter_result(receivers.recv(), std::nullopt), [&] {
+    receivers.close();
+  });
+  channel<int, MUTEX> direct;
+  check("send", check_waiter_result(direct.recv(), 42), check_waiter_result(direct.recv(), 43), [&] {
+    check_immediate(check_waiter_result(direct.send(42), true));
+    check_immediate(check_waiter_result(direct.send(43), true));
+  });
+  for (int capacity : {0, 1}) {
+    channel<int, MUTEX> queue(capacity);
+    if (capacity) {
+      check_immediate(check_waiter_result(queue.send(0), true));
+    }
+    check(capacity ? "buffered_recv" : "recv", check_waiter_result(queue.send(1), true), check_waiter_result(queue.send(2), true), [&] {
+      for (int i = 1 - capacity; i <= 2; ++i) {
+        check_immediate(check_waiter_result(queue.recv(), i));
+      }
+    });
+  }
+  channel<int, MUTEX> broadcast;
+  check("broadcast", check_waiter_result(broadcast.recv(), 42), check_waiter_result(broadcast.recv(), 42), [&] {
+    check_immediate(check_waiter_result(broadcast.broadcast(42), std::size_t{2}));
+  });
+}
+
+void test_mutex_handoff(bool reject) {
+  handoff_executor exec;
+  coro::mutex mtx;
+  ASSERT(mtx.try_lock());
+  auto task = check_waiter_result(mtx.scoped_lock()).bind_executor(exec);
+  task.current_coro_handle_.resume();
+  ASSERT(!task.await_ready());
+  exec.reject = reject;
+  mtx.unlock();
+  ASSERT(exec.posts == 1 && !task.await_ready() && mtx.is_locked());
+  ASSERT(exec.poll_one() == 1 && task.await_ready() && !mtx.is_locked());
+  task.await_resume();
+}
+
+#ifndef CORO_DISABLE_EXCEPTION
+void test_rejected_resume(std::string_view op) {
+  handoff_executor parent;
+  if (op == "callback") {
+    std::function<void()> release;
+    bool done = false;
+    auto task = gated_loser(release, done).bind_executor(parent);
+    task.current_coro_handle_.resume();
+    ASSERT(release && !done);
+    parent.reject = true;
+    release();
+    return;
+  }
+
+  // Finish on a separate executor after the parent has suspended.
+  executor_poll child;
+  int value = 0;
+  auto complete = [&](auto group) {
+    auto task = group.bind_executor(parent);
+    task.current_coro_handle_.resume();
+    ASSERT(parent.poll_one() == 1 && !task.await_ready());
+    parent.reject = true;
+    ASSERT(child.poll_one() == 1);
+  };
+  auto task = child_without_executor(value).bind_executor(child);
+  if (op == "all") {
+    complete(when_all(std::move(task)));
+  } else if (op == "any") {
+    complete(when_any(std::move(task)));
+  } else {
+    std::vector<async<void>> tasks;
+    tasks.push_back(std::move(task));
+    if (op == "all_vector") {
+      complete(when_all(std::move(tasks)));
+    } else if (op == "any_vector") {
+      complete(when_any(std::move(tasks)));
+    }
+  }
+}
+#endif
+
+int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
+#ifndef CORO_DISABLE_EXCEPTION
+  if (argc == 3) {
+    std::string_view kind = argv[1], op = argv[2];
+    try {
+      if (kind == "mt") {
+        test_waiter_posts<std::mutex>(op);
+      } else if (kind == "st") {
+        test_waiter_posts<dummy_mutex>(op);
+      } else if (op == "mutex") {
+        test_mutex_handoff(true);
+      } else {
+        test_rejected_resume(op);
+      }
+    } catch (...) {
+      return 1;
+    }
+    return 1;
+  }
+#endif
+  test_waiter_posts<std::mutex>();
+  test_waiter_posts<dummy_mutex>();
+  test_mutex_handoff(false);
+  check_coro_leak();
   test_detach_queued_start_ownership();
   for (bool worker : {false, true}) {
     retained_child_test::run<int>(false, worker);
