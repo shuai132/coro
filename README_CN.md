@@ -551,8 +551,9 @@ async<void> example() {
 }
 ```
 
-`when_any()` 至少需要一个 awaitable。它会在第一个任务完成时返回，但不会取消其他任务；较慢的任务会继续在各自
-executor 上运行。
+`when_any()` 至少需要一个 awaitable。传入空 vector 时，启动任务后会在等待处抛出 `std::invalid_argument`，
+定义 `CORO_DISABLE_EXCEPTION` 时则调用 `std::terminate()`。
+输入非空时，`when_any()` 在第一个任务完成时返回，不会取消其他任务。较慢的任务会继续在各自的执行器上运行。
 同样提供 `std::vector<async<T>>` 重载，返回 `std::pair<size_t, T>`（`void` 任务返回获胜索引 `size_t`）。
 如需停止剩余任务并安全释放共享资源，参见[协作式停止与收尾](docs/cooperative-stop_CN.md)。
 

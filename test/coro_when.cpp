@@ -270,6 +270,19 @@ void test_nested_when() {
 }
 
 #ifndef CORO_DISABLE_EXCEPTION
+template <typename T>
+void test_empty_when_any() {
+  auto result = when_any(std::vector<async<T>>{});
+  ASSERT(!result.await_ready());
+  result.current_coro_handle_.resume();
+  ASSERT(result.await_ready());
+  try {
+    (void)result.await_resume();
+    ASSERT(false);
+  } catch (const std::invalid_argument&) {
+  }
+}
+
 struct rejected_when_executor : executor_poll {
   bool reject_next_post = false;
 
@@ -1320,6 +1333,9 @@ int main() {
 #endif
   LOG("when_all/when_any test init");
 #ifndef CORO_DISABLE_EXCEPTION
+  test_empty_when_any<void>();
+  test_empty_when_any<int>();
+  check_coro_leak();
   test_rejected_when_launch<false>();
   test_rejected_when_launch<true>();
   test_when_any_partial_launch_failure();

@@ -6,9 +6,11 @@
 #include <new>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "assert_def.h"
 #include "coro/coro.hpp"
+#include "coro/when.hpp"
 #include "log.h"
 #include "utils.hpp"
 
@@ -87,6 +89,14 @@ int main(int argc, char** argv) {
     body_unwound = false;
     test_normal_completion<int>();
     return 0;
+  }
+  if (std::strcmp(argv[1], "empty_when_any") == 0) {
+    auto result = coro::when_any(std::vector<coro::async<void>>{});
+    std::set_terminate([] {
+      std::_Exit(std::current_exception() ? 2 : 0);
+    });
+    result.current_coro_handle_.resume();
+    return 1;
   }
   std::set_terminate(expect_termination);
   expected_body_unwound = true;

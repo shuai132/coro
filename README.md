@@ -581,8 +581,10 @@ async<void> example() {
 }
 ```
 
-`when_any()` requires at least one awaitable. It returns when the first task completes and does not cancel the remaining
-tasks; slower tasks continue running on their executors.
+`when_any()` requires at least one awaitable. Starting it with an empty vector throws `std::invalid_argument`
+at the await point or calls `std::terminate()` with `CORO_DISABLE_EXCEPTION`.
+For nonempty input, `when_any()` returns when the first task completes and does not cancel the remaining tasks.
+Slower tasks continue running on their executors.
 A `std::vector<async<T>>` overload is also provided, returning `std::pair<size_t, T>` (or `size_t` for `void`).
 To stop remaining tasks and safely release shared resources, see [Cooperative Stop and Cleanup](docs/cooperative-stop.md).
 

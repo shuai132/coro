@@ -4,9 +4,13 @@
 #include <atomic>
 #include <cassert>
 #include <coroutine>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <optional>
+#ifndef CORO_DISABLE_EXCEPTION
+#include <stdexcept>
+#endif
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -1017,7 +1021,13 @@ struct when_any_vector_awaiter {
 
 template <typename T>
 awaitable<std::conditional_t<std::is_void_v<T>, size_t, std::pair<size_t, T>>> when_any_vector_impl(std::vector<awaitable<T>> awaitables) {
-  assert(!awaitables.empty() && "when_any requires at least one awaitable");
+  if (awaitables.empty()) {
+#ifndef CORO_DISABLE_EXCEPTION
+    throw std::invalid_argument("when_any requires at least one awaitable");
+#else
+    std::terminate();
+#endif
+  }
   auto state = make_shared<when_any_vector_state<T>>();
   co_await when_init_state_awaiter<when_any_vector_state<T>>{state.get()};
 
