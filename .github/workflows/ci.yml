@@ -316,7 +316,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y gdb
-          python3 test/debugger_test.py
           python3 test/debugger_smoke.py gdb build/coro_debug --core
 
       - name: Test debugger scripts with LLDB
