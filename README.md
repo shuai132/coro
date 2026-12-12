@@ -1671,14 +1671,11 @@ For the no-exception configuration, use `-DCMAKE_CXX_FLAGS=-fno-exceptions -DCOR
 | `CORO_FRAME_CACHE_SLOTS` | 2 | Maximum cached frames per thread (positive integer) |
 | `CORO_FRAME_CACHE_MAX_BYTES` | 512 | Maximum cacheable frame size in bytes (positive integer) |
 | `CORO_WARNINGS_AS_ERRORS`      | ON (tests or examples) | Treat project build warnings as errors |
-| `CORO_TEST_RUNNER_VERY_SLOW`   | OFF                  | Relax test timing for slow runners |
 | `CORO_ENABLE_SANITIZE_ADDRESS` | OFF                  | Enable AddressSanitizer   |
 | `CORO_ENABLE_SANITIZE_THREAD`  | OFF                  | Enable ThreadSanitizer    |
 | `CORO_DISABLE_EXCEPTION`       | Detected if unset    | Disable exception support |
 | `CORO_SINGLE_THREAD`           | OFF                  | Confine coroutine-owned state to one executor thread |
 | `CORO_DEBUG_ASYNC_STACK`       | OFF                  | Enable async debugger metadata |
-
-`CORO_TEST_RUNNER_VERY_SLOW` is automatically enabled on macOS GitHub Actions runners.
 
 Library headers, project tests, and CMake consumer regressions must build without compiler warnings across the CI matrix.
 Warnings-as-errors are not exported through the library's interface to downstream consumers; consumer regression projects

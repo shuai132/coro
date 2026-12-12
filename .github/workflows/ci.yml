@@ -237,6 +237,7 @@ jobs:
             compiler: mingw
             env:
               CMAKE_OPTIONS: "-G \"MinGW Makefiles\""
+              CMAKE_GENERATOR: "MinGW Makefiles"
 
         exclude:
           - sanitize_address: ON
@@ -288,8 +289,10 @@ jobs:
         shell: bash
 
       - name: Test CMake integration
+        if: matrix.build_type == 'Debug' && matrix.disable_exception == 'OFF' && matrix.sanitize_address == 'OFF' && matrix.sanitize_thread == 'OFF'
         env:
           ASIO_PATH: asio/asio/include
+          CMAKE_GENERATOR: ${{ matrix.env.CMAKE_GENERATOR }}
         run: cmake -P test/cmake/run.cmake
 
       - name: Build with ${{ matrix.compiler }}

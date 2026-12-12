@@ -1599,14 +1599,11 @@ ctest --test-dir build_wasm --output-on-failure
 | `CORO_FRAME_CACHE_SLOTS` | 2 | 每线程最多缓存帧数（正整数） |
 | `CORO_FRAME_CACHE_MAX_BYTES` | 512 | 可缓存的单帧字节上限（正整数） |
 | `CORO_WARNINGS_AS_ERRORS`      | 构建测试或示例时 ON | 将项目构建警告视为错误       |
-| `CORO_TEST_RUNNER_VERY_SLOW`   | OFF         | 为慢速测试环境放宽时间限制      |
 | `CORO_ENABLE_SANITIZE_ADDRESS` | OFF         | 启用 AddressSanitizer |
 | `CORO_ENABLE_SANITIZE_THREAD`  | OFF         | 启用 ThreadSanitizer  |
 | `CORO_DISABLE_EXCEPTION`       | 未设置时自动探测 | 禁用异常支持              |
 | `CORO_SINGLE_THREAD`           | OFF         | 协程内部共享状态限定在唯一执行器线程 |
 | `CORO_DEBUG_ASYNC_STACK`       | OFF         | 启用异步调用链诊断信息 |
-
-macOS GitHub Actions runner 会自动启用 `CORO_TEST_RUNNER_VERY_SLOW`。
 
 库头文件、项目测试和 CMake 消费端回归测试必须在 CI 矩阵中保持零编译警告。警告视为错误的选项仅作用于
 项目测试，不通过库接口传播给消费者。ASIO 头文件作为外部系统头文件处理；GCC TSan 无法插桩 ASIO 的

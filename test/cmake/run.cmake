@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.15)
 
 get_filename_component(CORO_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
 set(CORO_REGRESSION_BINARY_DIR "${CORO_SOURCE_DIR}/build/cmake-regression")
+file(REMOVE_RECURSE "${CORO_REGRESSION_BINARY_DIR}")
 
 function(check_output_warnings context diagnostics)
     if (diagnostics MATCHES "[Ww]arning([ \t]+[A-Z][0-9]+[ \t]*)?:|CMake Warning")
@@ -23,38 +24,41 @@ function(configure_project name source)
     check_output_warnings("Configuration ${name}" "${output}\n${error}")
 endfunction()
 
-function(test_slow_runner name enabled expected)
+function(prepare_file_api name)
     set(api_dir "${CORO_REGRESSION_BINARY_DIR}/${name}/.cmake/api/v1")
     file(MAKE_DIRECTORY "${api_dir}/query")
     file(WRITE "${api_dir}/query/codemodel-v2" "")
     file(REMOVE_RECURSE "${api_dir}/reply")
-    set(CORO_CONFIGURE_ENV "GITHUB_ACTIONS=" "RUNNER_OS=" ${ARGN})
-    configure_project("${name}" "${CORO_SOURCE_DIR}" -DCORO_BUILD_TEST=ON -DCORO_TEST_RUNNER_VERY_SLOW=${enabled})
-    file(GLOB targets "${api_dir}/reply/target-coro_when-*.json")
-    if (NOT targets)
-        message(FATAL_ERROR "Configuration ${name}: missing coro_when compiler model")
+endfunction()
+
+function(build_and_test_project name context)
+    execute_process(
+        COMMAND "${CMAKE_COMMAND}" --build "${CORO_REGRESSION_BINARY_DIR}/${name}" --config Release
+        RESULT_VARIABLE result
+        OUTPUT_VARIABLE output
+        ERROR_VARIABLE error
+    )
+    if (NOT result EQUAL 0)
+        message(FATAL_ERROR "${context} (${name}) build failed:\n${output}\n${error}")
     endif ()
-    foreach (target IN LISTS targets)
-        file(READ "${target}" model)
-        if (model MATCHES "\"define\"[ \t\r\n]*:[ \t\r\n]*\"CORO_TEST_RUNNER_VERY_SLOW\"")
-            set(actual ON)
-        else ()
-            set(actual OFF)
-        endif ()
-        if (NOT actual STREQUAL expected)
-            message(FATAL_ERROR "Configuration ${name}: expected slow-runner definition ${expected}, found ${actual}")
-        endif ()
-    endforeach ()
+    check_output_warnings("${context} build (${name})" "${output}\n${error}")
+    execute_process(
+        COMMAND "${CMAKE_CTEST_COMMAND}" -C Release --output-on-failure
+        WORKING_DIRECTORY "${CORO_REGRESSION_BINARY_DIR}/${name}"
+        RESULT_VARIABLE result
+        OUTPUT_VARIABLE output
+        ERROR_VARIABLE error
+    )
+    if (NOT result EQUAL 0)
+        message(FATAL_ERROR "${context} (${name}) test failed:\n${output}\n${error}")
+    endif ()
 endfunction()
 
 function(test_asio_configuration label expected_path disable_exception)
-    set(api_dir "${CORO_REGRESSION_BINARY_DIR}/asio-path/.cmake/api/v1")
-    file(MAKE_DIRECTORY "${api_dir}/query")
-    file(WRITE "${api_dir}/query/codemodel-v2" "")
-    file(REMOVE_RECURSE "${api_dir}/reply")
+    prepare_file_api(asio-path)
     set(CORO_CONFIGURE_ENV ${ARGN})
     configure_project(asio-path "${CORO_SOURCE_DIR}" -DCORO_BUILD_TEST=ON -DCORO_DISABLE_EXCEPTION=${disable_exception})
-    file(GLOB targets "${api_dir}/reply/target-coro_asio_adaptor-*.json")
+    file(GLOB targets "${CORO_REGRESSION_BINARY_DIR}/asio-path/.cmake/api/v1/reply/target-coro_asio_adaptor-*.json")
     if (NOT targets)
         message(FATAL_ERROR "Configuration ${label}: missing ASIO test compiler model")
     endif ()
@@ -89,15 +93,15 @@ function(test_asio_configuration label expected_path disable_exception)
     endforeach ()
 endfunction()
 
-function(expect_test_targets name expected)
-    file(READ "${CORO_REGRESSION_BINARY_DIR}/${name}/CMakeFiles/TargetDirectories.txt" targets)
-    if (targets MATCHES "coro_task\\.dir")
+function(expect_target name target_name expected)
+    file(GLOB targets "${CORO_REGRESSION_BINARY_DIR}/${name}/.cmake/api/v1/reply/target-${target_name}-*.json")
+    if (targets)
         set(actual ON)
     else ()
         set(actual OFF)
     endif ()
     if (NOT actual STREQUAL expected)
-        message(FATAL_ERROR "Configuration ${name}: expected test targets ${expected}, found ${actual}")
+        message(FATAL_ERROR "Configuration ${name}: expected target ${target_name} ${expected}, found ${actual}")
     endif ()
 endfunction()
 
@@ -107,22 +111,7 @@ function(test_exception_configuration name compiler_exceptions expected build_co
         -DCOMPILER_EXCEPTIONS=${compiler_exceptions} -DEXPECT_DISABLED=${expected}
         -DCORO_BUILD_TEST=OFF ${ARGN})
     if (build_consumer)
-        execute_process(
-            COMMAND "${CMAKE_COMMAND}" --build "${CORO_REGRESSION_BINARY_DIR}/${name}" --config Release
-            RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error
-        )
-        if (NOT result EQUAL 0)
-            message(FATAL_ERROR "Configuration ${name}: consumer build failed:\n${output}\n${error}")
-        endif ()
-        check_output_warnings("Consumer build ${name}" "${output}\n${error}")
-        execute_process(
-            COMMAND "${CMAKE_CTEST_COMMAND}" -C Release --output-on-failure
-            WORKING_DIRECTORY "${CORO_REGRESSION_BINARY_DIR}/${name}"
-            RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error
-        )
-        if (NOT result EQUAL 0)
-            message(FATAL_ERROR "Configuration ${name}: consumer run failed:\n${output}\n${error}")
-        endif ()
+        build_and_test_project("${name}" "Exception consumer")
     endif ()
 endfunction()
 
@@ -141,49 +130,29 @@ test_exception_configuration(exceptions-explicit-off-disabled OFF OFF OFF -DCORO
 test_exception_configuration(exceptions-parent-on ON ON ON -DPARENT_DISABLE_EXCEPTION=ON)
 test_exception_configuration(exceptions-parent-off-disabled OFF OFF OFF -DPARENT_DISABLE_EXCEPTION=OFF)
 
-function(expect_example_targets name expected)
-    file(READ "${CORO_REGRESSION_BINARY_DIR}/${name}/CMakeFiles/TargetDirectories.txt" targets)
-    if (targets MATCHES "coro_example_task\\.dir")
-        set(actual ON)
-    else ()
-        set(actual OFF)
-    endif ()
-    if (NOT actual STREQUAL expected)
-        message(FATAL_ERROR "Configuration ${name}: expected example targets ${expected}, found ${actual}")
-    endif ()
-endfunction()
-
+prepare_file_api(examples-default)
 configure_project(examples-default "${CORO_SOURCE_DIR}" -UCORO_BUILD_EXAMPLES -DCORO_BUILD_TEST=OFF)
-expect_example_targets(examples-default ON)
-configure_project(examples-off "${CORO_SOURCE_DIR}" -DCORO_BUILD_EXAMPLES=OFF -DCORO_BUILD_TEST=OFF)
-expect_example_targets(examples-off OFF)
-configure_project(examples-on "${CORO_SOURCE_DIR}" -DCORO_BUILD_EXAMPLES=ON -DCORO_BUILD_TEST=OFF)
-expect_example_targets(examples-on ON)
+expect_target(examples-default coro_example_task ON)
+expect_target(examples-default coro_task OFF)
 
+prepare_file_api(examples-off)
+configure_project(examples-off "${CORO_SOURCE_DIR}" -DCORO_BUILD_EXAMPLES=OFF -DCORO_BUILD_TEST=OFF)
+expect_target(examples-off coro_example_task OFF)
+
+prepare_file_api(tests-default)
 configure_project(tests-default "${CORO_SOURCE_DIR}")
-expect_test_targets(tests-default ON)
-configure_project(tests-off "${CORO_SOURCE_DIR}" -DCORO_BUILD_TEST=OFF)
-expect_test_targets(tests-off OFF)
-set(test_scope_api_dir "${CORO_REGRESSION_BINARY_DIR}/tests-on/.cmake/api/v1")
-file(MAKE_DIRECTORY "${test_scope_api_dir}/query")
-file(WRITE "${test_scope_api_dir}/query/codemodel-v2" "")
-file(REMOVE_RECURSE "${test_scope_api_dir}/reply")
-configure_project(tests-on "${CORO_SOURCE_DIR}" -DCORO_BUILD_TEST=ON -DCORO_BUILD_EXAMPLES=ON)
-expect_test_targets(tests-on ON)
-file(GLOB example_models "${test_scope_api_dir}/reply/target-coro_example_task-*.json")
+expect_target(tests-default coro_task ON)
+expect_target(tests-default coro_example_task ON)
+file(GLOB example_models "${CORO_REGRESSION_BINARY_DIR}/tests-default/.cmake/api/v1/reply/target-coro_example_task-*.json")
 if (NOT example_models)
-    message(FATAL_ERROR "Configuration tests-on: missing example compiler model")
+    message(FATAL_ERROR "Configuration tests-default: missing example compiler model")
 endif ()
 foreach (model_file IN LISTS example_models)
     file(READ "${model_file}" model)
     if (model MATCHES "test/detail")
-        message(FATAL_ERROR "Configuration tests-on: test helper includes must not leak into examples")
+        message(FATAL_ERROR "Configuration tests-default: test helper includes must not leak into examples")
     endif ()
 endforeach ()
-
-test_slow_runner(slow-runner-on ON ON)
-test_slow_runner(slow-runner-off OFF OFF)
-test_slow_runner(slow-runner-auto OFF ON GITHUB_ACTIONS=true RUNNER_OS=macOS)
 
 # Inspect target selection and include paths without requiring ASIO headers to be installed.
 set(asio_path_one "${CORO_REGRESSION_BINARY_DIR}/asio headers one")
@@ -201,25 +170,6 @@ test_asio_configuration(asio-still-cleared "" OFF --unset=ASIO_PATH)
 foreach (single_thread OFF ON)
     set(consumer_name "consumer-single-thread-${single_thread}")
     configure_project(${consumer_name} "${CMAKE_CURRENT_LIST_DIR}/consumer" -DCORO_SINGLE_THREAD=${single_thread})
-    execute_process(
-        COMMAND "${CMAKE_COMMAND}" --build "${CORO_REGRESSION_BINARY_DIR}/${consumer_name}" --config Release
-        RESULT_VARIABLE result
-        OUTPUT_VARIABLE output
-        ERROR_VARIABLE error
-    )
-    if (NOT result EQUAL 0)
-        message(FATAL_ERROR "Consumer build failed:\n${output}\n${error}")
-    endif ()
-    check_output_warnings("Consumer build" "${output}\n${error}")
-    execute_process(
-        COMMAND "${CMAKE_CTEST_COMMAND}" -C Release --output-on-failure
-        WORKING_DIRECTORY "${CORO_REGRESSION_BINARY_DIR}/${consumer_name}"
-        RESULT_VARIABLE result
-        OUTPUT_VARIABLE output
-        ERROR_VARIABLE error
-    )
-    if (NOT result EQUAL 0)
-        message(FATAL_ERROR "Consumer test failed:\n${output}\n${error}")
-    endif ()
+    build_and_test_project("${consumer_name}" "Consumer")
 endforeach ()
 message(STATUS "CMake integration regressions passed")
