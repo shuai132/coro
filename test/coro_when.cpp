@@ -191,7 +191,7 @@ static_assert(!noexcept(
 
 using nested_when_executor = test_helpers::depth_tracking_executor;
 
-template <bool ANY, typename T>
+template <bool ANY, typename T, bool VECTOR>
 async<T> nested_when_task(int depth, bool delayed, bool fail, std::shared_ptr<int> frame_token) {
   if (depth == 0) {
     if (delayed) {
@@ -208,31 +208,49 @@ async<T> nested_when_task(int depth, bool delayed, bool fail, std::shared_ptr<in
       co_return 42;
     }
   }
-  if constexpr (ANY) {
-    auto result = co_await when_any(nested_when_task<ANY, T>(depth - 1, delayed, fail, frame_token));
+  auto child = nested_when_task<ANY, T, VECTOR>(depth - 1, delayed, fail, frame_token);
+  if constexpr (VECTOR) {
+    std::vector<async<T>> tasks;
+    tasks.push_back(std::move(child));
+    if constexpr (ANY) {
+      auto result = co_await when_any(std::move(tasks));
+      if constexpr (std::is_void_v<T>) {
+        ASSERT(result == 0);
+      } else {
+        ASSERT(result.first == 0);
+        co_return result.second;
+      }
+    } else if constexpr (std::is_void_v<T>) {
+      co_await when_all(std::move(tasks));
+    } else {
+      auto results = co_await when_all(std::move(tasks));
+      co_return results.front();
+    }
+  } else if constexpr (ANY) {
+    auto result = co_await when_any(std::move(child));
     ASSERT(result.index == 0);
     if constexpr (!std::is_void_v<T>) {
       co_return result.template get<0>();
     }
   } else {
     if constexpr (std::is_void_v<T>) {
-      co_await when_all(nested_when_task<ANY, T>(depth - 1, delayed, fail, frame_token));
+      co_await when_all(std::move(child));
     } else {
-      co_return co_await when_all(nested_when_task<ANY, T>(depth - 1, delayed, fail, frame_token));
+      co_return co_await when_all(std::move(child));
     }
   }
 }
 
-template <bool ANY, typename T>
+template <bool ANY, typename T, bool VECTOR>
 async<void> await_nested_when(bool delayed, bool fail, std::shared_ptr<int> frame_token) {
 #ifndef CORO_DISABLE_EXCEPTION
   bool caught = false;
   try {
 #endif
     if constexpr (std::is_void_v<T>) {
-      co_await nested_when_task<ANY, T>(128, delayed, fail, frame_token);
+      co_await nested_when_task<ANY, T, VECTOR>(128, delayed, fail, frame_token);
     } else {
-      ASSERT((co_await nested_when_task<ANY, T>(128, delayed, fail, frame_token)) == 42);
+      ASSERT((co_await nested_when_task<ANY, T, VECTOR>(128, delayed, fail, frame_token)) == 42);
     }
 #ifndef CORO_DISABLE_EXCEPTION
   } catch (const std::runtime_error& error) {
@@ -243,7 +261,7 @@ async<void> await_nested_when(bool delayed, bool fail, std::shared_ptr<int> fram
 #endif
 }
 
-template <bool ANY, typename T>
+template <bool ANY, typename T, bool VECTOR = false>
 void test_nested_when() {
   for (bool delayed : {false, true}) {
     for (bool fail : {false, true}) {
@@ -255,7 +273,7 @@ void test_nested_when() {
       nested_when_executor executor;
       auto frame_token = std::make_shared<int>(0);
       bool completed = false;
-      await_nested_when<ANY, T>(delayed, fail, frame_token).detach(executor, [&] {
+      await_nested_when<ANY, T, VECTOR>(delayed, fail, frame_token).detach(executor, [&] {
         completed = true;
       });
       for (int attempt = 0; !completed && attempt < 10000; ++attempt) {
@@ -1386,6 +1404,10 @@ int main() {
   test_nested_when<false, int>();
   test_nested_when<true, void>();
   test_nested_when<true, int>();
+  test_nested_when<false, void, true>();
+  test_nested_when<false, int, true>();
+  test_nested_when<true, void, true>();
+  test_nested_when<true, int, true>();
   test_when_all_reentrant_completion();
   test_when_any_vector_reentrancy(false);
 #ifndef CORO_DISABLE_EXCEPTION

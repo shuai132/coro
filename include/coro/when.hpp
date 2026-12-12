@@ -398,7 +398,7 @@ struct when_all_vector_state {
     if (++completed_count == total_count && parent_handle) {
       auto h = std::exchange(parent_handle, {});
       lock.unlock();
-      resume_via(parent_exec, h);
+      post_resume_via(parent_exec, h);
     }
   }
 
@@ -462,7 +462,7 @@ struct when_all_vector_awaiter {
   }
 
   return_type await_resume() {
-    // Release the slots on return or unwind, even if the last child is resuming us inline.
+    // Release the slots on return or unwind, even if the last child still holds the state.
     [[maybe_unused]] auto results = std::move(state->results);
 #ifndef CORO_DISABLE_EXCEPTION
     if (auto error = std::exchange(state->exception, {})) {
@@ -857,7 +857,7 @@ struct when_any_vector_state {
     if (parent_handle) {
       auto h = std::exchange(parent_handle, {});
       lock.unlock();
-      resume_via(parent_exec, h);
+      post_resume_via(parent_exec, h);
     }
   }
 
@@ -902,7 +902,7 @@ awaitable<void> when_any_vector_task(size_t index, awaitable<T> task, shared_ptr
     } else if (!state->try_store(co_await awaitable<T>{std::move(task)})) {
       co_return;
     }
-    // The child frame and the moved-from value must be gone before inline resumption.
+    // The child frame and the moved-from value must be gone before publishing completion.
     state->winning_index = index;
     state->publish_completion();
 #ifndef CORO_DISABLE_EXCEPTION
