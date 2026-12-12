@@ -62,7 +62,6 @@ cmake -S . -B build -DCORO_DISABLE_EXCEPTION=ON && cmake --build build
 ./coro_event             # 事件测试
 ./coro_broadcast         # 通道广播测试
 ./coro_multi_thread      # 多线程测试
-./coro_multi_thread_st   # 多线程测试（单线程模式）
 ./coro_coro_local        # 协程本地存储测试（目标名保留当前 CMake 命名）
 ./coro_asio_adaptor      # ASIO 适配器测试；无 ASIO 或禁用异常时为空占位测试
 ```
@@ -78,7 +77,7 @@ tests=(
   coro_channel coro_broadcast coro_when
   coro_wait_group coro_wait_group_mt coro_latch coro_event
   coro_semaphore coro_semaphore_mt
-  coro_multi_thread coro_multi_thread_st coro_coro_local coro_asio_adaptor
+  coro_multi_thread coro_coro_local coro_asio_adaptor
 )
 
 for t in "${tests[@]}"; do

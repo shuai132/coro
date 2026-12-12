@@ -2,13 +2,12 @@
 #include <atomic>
 #include <stdexcept>
 #include <string>
-#include <thread>
-#include <vector>
 
+#include "assert_def.h"
 #include "coro.hpp"
-#include "detail/assert_def.h"
-#include "detail/log.h"
-#include "detail/utils.hpp"
+#include "log.h"
+#include "test_helpers.hpp"
+#include "utils.hpp"
 
 using namespace coro;
 
@@ -26,12 +25,12 @@ async<void> test_basic_spawn_and_join() {
 
   for (int i = 1; i <= 5; ++i) {
     scope.spawn(*exec, [](int& total, int value) -> async<void> {
-      co_await sleep(std::chrono::milliseconds(value * 5));
+      co_await sleep(0ms);
       total += value;
     }(sum, i));
   }
 
-  ASSERT(scope.pending() > 0);
+  ASSERT(scope.pending() == 5);
   co_await scope.join();
   ASSERT(scope.pending() == 0);
   ASSERT(sum == 15);
@@ -43,13 +42,13 @@ async<void> test_spawn_local_and_value_tasks() {
 
   // Both void and non-void tasks are accepted by async_scope.
   co_await scope.spawn_local([](int& cnt) -> async<int> {
-    co_await sleep(10ms);
+    co_await sleep(0ms);
     ++cnt;
     co_return 42;
   }(completed));
 
   co_await scope.spawn_local([](int& cnt) -> async<void> {
-    co_await sleep(5ms);
+    co_await sleep(0ms);
     ++cnt;
   }(completed));
 
@@ -63,14 +62,14 @@ async<void> test_scope_reuse_after_join() {
   int count = 0;
 
   co_await scope.spawn_local([](int& c) -> async<void> {
-    co_await sleep(5ms);
+    co_await sleep(0ms);
     ++c;
   }(count));
   co_await scope.join();
   ASSERT(count == 1);
 
   co_await scope.spawn_local([](int& c) -> async<void> {
-    co_await sleep(5ms);
+    co_await sleep(0ms);
     ++c;
   }(count));
   co_await scope.join();
@@ -83,7 +82,7 @@ async<void> test_single_thread_scope() {
 
   for (int i = 0; i < 4; ++i) {
     co_await scope.spawn_local([](int& c) -> async<void> {
-      co_await sleep(5ms);
+      co_await sleep(0ms);
       ++c;
     }(count));
   }
@@ -97,17 +96,21 @@ async<void> test_single_thread_scope() {
 async<void> test_scope_exception_propagation() {
   async_scope scope;
   int finished = 0;
+  event_st thrower_done;
 
-  co_await scope.spawn_local([](int& done) -> async<void> {
-    co_await sleep(5ms);
+  co_await scope.spawn_local([](int& done, event_st& signal) -> async<void> {
+    co_await sleep(0ms);
     ++done;
+    signal.set();
     throw std::runtime_error("scoped boom");
-  }(finished));
+  }(finished, thrower_done));
 
-  co_await scope.spawn_local([](int& done) -> async<void> {
-    co_await sleep(20ms);
+  co_await scope.spawn_local([](int& done, event_st& signal) -> async<void> {
+    // Deterministically finish after the throwing sibling has already thrown.
+    co_await signal;
+    co_await sleep(0ms);
     ++done;
-  }(finished));
+  }(finished, thrower_done));
 
   bool caught = false;
   try {
@@ -149,33 +152,27 @@ void test_scope_with_stopped_executor() {
 }
 
 void test_scope_multi_thread() {
-  executor_loop exec1;
-  executor_loop exec2;
-  std::thread t1([&] {
-    exec1.run_loop();
-  });
-  std::thread t2([&] {
-    exec2.run_loop();
-  });
+  test_helpers::executor_thread t1;
+  test_helpers::executor_thread t2;
 
   std::atomic<int> counter{0};
-  auto driver = [&]() -> async<void> {
+  auto driver = [](executor& e1, executor& e2, std::atomic<int>& cnt) -> async<void> {
     async_scope_mt scope;
     for (int i = 0; i < 20; ++i) {
-      auto& target = (i % 2 == 0) ? exec1 : exec2;
-      scope.spawn(target, [](std::atomic<int>& cnt) -> async<void> {
-        co_await sleep(2ms);
-        cnt.fetch_add(1, std::memory_order_relaxed);
-      }(counter));
+      auto& target = (i % 2 == 0) ? e1 : e2;
+      scope.spawn(target, [](std::atomic<int>& c) -> async<void> {
+        co_await sleep(0ms);
+        c.fetch_add(1, std::memory_order_relaxed);
+      }(cnt));
     }
     co_await scope.join();
-    ASSERT(counter.load(std::memory_order_relaxed) == 20);
+    ASSERT(cnt.load(std::memory_order_relaxed) == 20);
     ASSERT(scope.pending() == 0);
   };
 
-  driver().detach(exec1, [&] {
-    exec1.stop();
-    exec2.stop();
+  driver(t1.exec, t2.exec, counter).detach(t1.exec, [&] {
+    t1.stop();
+    t2.stop();
   });
 
   t1.join();

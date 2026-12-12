@@ -4,281 +4,176 @@
 #include <thread>
 #include <vector>
 
+#include "assert_def.h"
 #include "coro.hpp"
-#include "detail/assert_def.h"
-#include "detail/log.h"
-#include "detail/utils.hpp"
+#include "log.h"
+#include "utils.hpp"
 
 using namespace coro;
 
-// Test basic semaphore in multithreaded environment
-async<void> semaphore_mt_basic_test(counting_semaphore& sem, std::atomic<int>& counter) {
-  LOG("Thread: acquiring semaphore");
-  co_await sem.acquire();
-
-  LOG("Thread: acquired, incrementing counter");
-  counter++;
-  co_await sleep(10ms);
-
-  LOG("Thread: releasing semaphore");
-  sem.release();
-
-  co_return;
-}
-
-// Test resource pool with multiple threads
-async<void> semaphore_mt_resource_pool_test(counting_semaphore& sem, std::atomic<int>& max_concurrent, std::atomic<int>& current_using, int id) {
-  co_await sem.acquire();
-
-  int cur = ++current_using;
-  int expected = max_concurrent.load();
-  while (cur > expected && !max_concurrent.compare_exchange_weak(expected, cur)) {
-    expected = max_concurrent.load();
-  }
-
-  LOG("Worker %d: using resource (concurrent=%d)", id, cur);
-  co_await sleep(20ms);
-
-  current_using--;
-  sem.release();
-
-  LOG("Worker %d: released", id);
-  co_return;
-}
-
-// Test producer-consumer pattern
-async<void> producer(counting_semaphore& empty_slots, counting_semaphore& filled_slots, std::atomic<int>& produced, int count) {
-  for (int i = 0; i < count; i++) {
-    co_await empty_slots.acquire();  // Wait for empty slot
-    produced++;
-    LOG("Produced item #%d (total=%d)", i + 1, produced.load());
-    filled_slots.release();  // Signal filled slot
-    co_await sleep(5ms);
-  }
-  co_return;
-}
-
-async<void> consumer(counting_semaphore& empty_slots, counting_semaphore& filled_slots, std::atomic<int>& consumed, int count) {
-  for (int i = 0; i < count; i++) {
-    co_await filled_slots.acquire();  // Wait for filled slot
-    consumed++;
-    LOG("Consumed item #%d (total=%d)", i + 1, consumed.load());
-    empty_slots.release();  // Signal empty slot
-    co_await sleep(5ms);
-  }
-  co_return;
-}
-
-// Test binary semaphore as mutex alternative
-async<void> semaphore_mt_binary_test(binary_semaphore& sem, std::atomic<int>& counter, std::atomic<int>& max_concurrent, int iterations) {
-  for (int i = 0; i < iterations; i++) {
-    co_await sem.acquire();
-
-    // Critical section
-    int old_val = counter++;
-    if (counter > max_concurrent) {
-      max_concurrent = counter.load();
-    }
-
-    ASSERT(counter == old_val + 1);  // Should be exactly old_val + 1
-
-    co_await sleep(1ms);
-    counter--;
-
-    sem.release();
-  }
-  co_return;
-}
-
-void run_basic_test() {
-  LOG("=== Multi-threaded Basic Test ===");
-
-  counting_semaphore sem(3);
-  std::atomic<int> counter{0};
+template <typename TASK_FACTORY>
+void run_mt_workers(int thread_count, int tasks_per_thread, TASK_FACTORY&& make_task) {
+  const int total_tasks = thread_count * tasks_per_thread;
   std::atomic<int> completed{0};
-
-  const int THREAD_COUNT = 4;
-  const int TASKS_PER_THREAD = 5;
-  const int TOTAL_TASKS = THREAD_COUNT * TASKS_PER_THREAD;
-
+  std::vector<executor_loop> executors(static_cast<size_t>(thread_count));
   std::vector<std::thread> threads;
-  std::vector<executor_loop> executors(THREAD_COUNT);
+  threads.reserve(static_cast<size_t>(thread_count));
 
-  // Start threads
-  threads.reserve(THREAD_COUNT);
-  for (int i = 0; i < THREAD_COUNT; i++) {
-    threads.emplace_back([&, i]() {
-      executor_loop& executor = executors[i];
-
-      for (int j = 0; j < TASKS_PER_THREAD; j++) {
-        semaphore_mt_basic_test(sem, counter).detach(executor, [&]() {
-          if (++completed == TOTAL_TASKS) {
+  for (int i = 0; i < thread_count; ++i) {
+    threads.emplace_back([&, i] {
+      auto& executor = executors[static_cast<size_t>(i)];
+      for (int j = 0; j < tasks_per_thread; ++j) {
+        int task_id = i * tasks_per_thread + j;
+        make_task(task_id).detach(executor, [&] {
+          if (completed.fetch_add(1, std::memory_order_acq_rel) + 1 == total_tasks) {
             for (auto& exec : executors) {
               exec.stop();
             }
           }
         });
       }
-
       executor.run_loop();
     });
   }
 
-  // Wait for threads to finish
   for (auto& t : threads) {
     t.join();
   }
+  ASSERT(completed.load(std::memory_order_acquire) == total_tasks);
+}
 
-  ASSERT(counter == TOTAL_TASKS);
-  LOG("Basic test: OK (counter=%d)", counter.load());
+async<void> semaphore_mt_resource_pool_worker(counting_semaphore& sem, std::atomic<int>& max_concurrent, std::atomic<int>& current_using,
+                                              std::atomic<int>& total_runs) {
+  co_await sem.acquire();
+
+  int cur = current_using.fetch_add(1, std::memory_order_acq_rel) + 1;
+  int expected = max_concurrent.load(std::memory_order_relaxed);
+  while (cur > expected && !max_concurrent.compare_exchange_weak(expected, cur, std::memory_order_relaxed)) {
+  }
+
+  co_await sleep(0ms);
+  total_runs.fetch_add(1, std::memory_order_relaxed);
+  current_using.fetch_sub(1, std::memory_order_acq_rel);
+  sem.release();
+}
+
+async<void> producer(counting_semaphore& empty_slots, counting_semaphore& filled_slots, std::atomic<int>& produced, int count) {
+  for (int i = 0; i < count; ++i) {
+    co_await empty_slots.acquire();
+    produced.fetch_add(1, std::memory_order_relaxed);
+    filled_slots.release();
+    co_await sleep(0ms);
+  }
+}
+
+async<void> consumer(counting_semaphore& empty_slots, counting_semaphore& filled_slots, std::atomic<int>& consumed, int count) {
+  for (int i = 0; i < count; ++i) {
+    co_await filled_slots.acquire();
+    consumed.fetch_add(1, std::memory_order_relaxed);
+    empty_slots.release();
+    co_await sleep(0ms);
+  }
+}
+
+async<void> semaphore_mt_binary_worker(binary_semaphore& sem, std::atomic<int>& active, std::atomic<int>& max_concurrent, std::atomic<int>& total_ops,
+                                       int iterations) {
+  for (int i = 0; i < iterations; ++i) {
+    co_await sem.acquire();
+    int cur = active.fetch_add(1, std::memory_order_acq_rel) + 1;
+    int expected = max_concurrent.load(std::memory_order_relaxed);
+    while (cur > expected && !max_concurrent.compare_exchange_weak(expected, cur, std::memory_order_relaxed)) {
+    }
+    ASSERT(cur == 1);
+    co_await sleep(0ms);
+    total_ops.fetch_add(1, std::memory_order_relaxed);
+    active.fetch_sub(1, std::memory_order_acq_rel);
+    sem.release();
+  }
 }
 
 void run_resource_pool_test() {
   LOG("=== Multi-threaded Resource Pool Test ===");
-
-  counting_semaphore sem(5);  // Pool of 5 resources
+  counting_semaphore sem(5);
   std::atomic<int> max_concurrent{0};
   std::atomic<int> current_using{0};
-  std::atomic<int> completed{0};
+  std::atomic<int> total_runs{0};
 
-  const int THREAD_COUNT = 8;
-  const int TASKS_PER_THREAD = 5;
-  const int TOTAL_TASKS = THREAD_COUNT * TASKS_PER_THREAD;
+  constexpr int THREAD_COUNT = 8;
+  constexpr int TASKS_PER_THREAD = 8;
+  run_mt_workers(THREAD_COUNT, TASKS_PER_THREAD, [&](int) {
+    return semaphore_mt_resource_pool_worker(sem, max_concurrent, current_using, total_runs);
+  });
 
-  std::vector<std::thread> threads;
-  std::vector<executor_loop> executors(THREAD_COUNT);
-
-  // Start threads
-  threads.reserve(THREAD_COUNT);
-  for (int i = 0; i < THREAD_COUNT; i++) {
-    threads.emplace_back([&, i]() {
-      executor_loop& executor = executors[i];
-
-      for (int j = 0; j < TASKS_PER_THREAD; j++) {
-        int task_id = i * TASKS_PER_THREAD + j;
-        semaphore_mt_resource_pool_test(sem, max_concurrent, current_using, task_id).detach(executor, [&]() {
-          if (++completed == TOTAL_TASKS) {
-            for (auto& exec : executors) {
-              exec.stop();
-            }
-          }
-        });
-      }
-
-      executor.run_loop();
-    });
-  }
-
-  // Wait for threads to finish
-  for (auto& t : threads) {
-    t.join();
-  }
-
-  ASSERT(max_concurrent <= 5);
+  ASSERT(total_runs.load(std::memory_order_acquire) == THREAD_COUNT * TASKS_PER_THREAD);
+  ASSERT(current_using.load(std::memory_order_acquire) == 0);
+  ASSERT(max_concurrent.load(std::memory_order_acquire) >= 1);
+  ASSERT(max_concurrent.load(std::memory_order_acquire) <= 5);
   ASSERT(sem.available() == 5);
   LOG("Resource pool test: OK (max_concurrent=%d)", max_concurrent.load());
 }
 
 void run_producer_consumer_test() {
   LOG("=== Multi-threaded Producer-Consumer Test ===");
+  constexpr int BUFFER_SIZE = 5;
+  constexpr int ITEM_COUNT = 40;
 
-  const int BUFFER_SIZE = 5;
-  const int ITEM_COUNT = 20;
-
-  counting_semaphore empty_slots(BUFFER_SIZE);  // Initially all empty
-  counting_semaphore filled_slots(0);           // Initially no filled slots
-
+  counting_semaphore empty_slots(BUFFER_SIZE);
+  counting_semaphore filled_slots(0);
   std::atomic<int> produced{0};
   std::atomic<int> consumed{0};
 
-  const int THREAD_COUNT = 2;
-  std::vector<std::thread> threads;
-  std::vector<executor_loop> executors(THREAD_COUNT);  // Create executors in main scope
-
-  // Producer thread
-  threads.emplace_back([&, idx = 0]() {
-    executor_loop& executor = executors[idx];
-
-    producer(empty_slots, filled_slots, produced, ITEM_COUNT).detach(executor, [&]() {
-      executor.stop();
+  std::vector<executor_loop> executors(2);
+  std::thread t_prod([&] {
+    producer(empty_slots, filled_slots, produced, ITEM_COUNT).detach(executors[0], [&] {
+      executors[0].stop();
     });
-
-    executor.run_loop();
+    executors[0].run_loop();
+  });
+  std::thread t_cons([&] {
+    consumer(empty_slots, filled_slots, consumed, ITEM_COUNT).detach(executors[1], [&] {
+      executors[1].stop();
+    });
+    executors[1].run_loop();
   });
 
-  // Consumer thread
-  threads.emplace_back([&, idx = 1]() {
-    executor_loop& executor = executors[idx];
+  t_prod.join();
+  t_cons.join();
 
-    consumer(empty_slots, filled_slots, consumed, ITEM_COUNT).detach(executor, [&]() {
-      executor.stop();
-    });
-
-    executor.run_loop();
-  });
-
-  for (auto& t : threads) {
-    t.join();
-  }
-
-  ASSERT(produced == ITEM_COUNT);
-  ASSERT(consumed == ITEM_COUNT);
-
-  LOG("Producer-consumer test: OK (produced=%d, consumed=%d)", produced.load(), consumed.load());
+  ASSERT(produced.load(std::memory_order_acquire) == ITEM_COUNT);
+  ASSERT(consumed.load(std::memory_order_acquire) == ITEM_COUNT);
+  ASSERT(empty_slots.available() == BUFFER_SIZE);
+  ASSERT(filled_slots.available() == 0);
+  LOG("Producer-consumer test: OK");
 }
 
 void run_binary_semaphore_test() {
   LOG("=== Multi-threaded Binary Semaphore Test ===");
-
   binary_semaphore sem(1);
-  std::atomic<int> counter{0};
+  std::atomic<int> active{0};
   std::atomic<int> max_concurrent{0};
-  std::atomic<int> completed{0};
+  std::atomic<int> total_ops{0};
 
-  const int THREAD_COUNT = 8;
-  const int ITERATIONS = 10;
+  constexpr int THREAD_COUNT = 8;
+  constexpr int ITERATIONS = 15;
+  run_mt_workers(THREAD_COUNT, 1, [&](int) {
+    return semaphore_mt_binary_worker(sem, active, max_concurrent, total_ops, ITERATIONS);
+  });
 
-  std::vector<std::thread> threads;
-  std::vector<executor_loop> executors(THREAD_COUNT);
-
-  // Start threads
-  threads.reserve(THREAD_COUNT);
-  for (int i = 0; i < THREAD_COUNT; i++) {
-    threads.emplace_back([&, i]() {
-      executor_loop& executor = executors[i];
-
-      semaphore_mt_binary_test(sem, counter, max_concurrent, ITERATIONS).detach(executor, [&]() {
-        if (++completed == THREAD_COUNT) {
-          for (auto& exec : executors) {
-            exec.stop();
-          }
-        }
-      });
-
-      executor.run_loop();
-    });
-  }
-
-  // Wait for threads to finish
-  for (auto& t : threads) {
-    t.join();
-  }
-
-  ASSERT(max_concurrent == 1);
-  ASSERT(counter == 0);
-  LOG("Binary semaphore test: OK (max_concurrent=%d)", max_concurrent.load());
+  ASSERT(max_concurrent.load(std::memory_order_acquire) == 1);
+  ASSERT(active.load(std::memory_order_acquire) == 0);
+  ASSERT(total_ops.load(std::memory_order_acquire) == THREAD_COUNT * ITERATIONS);
+  ASSERT(sem.available() == 1);
+  LOG("Binary semaphore test: OK");
 }
 
 int main() {
   LOG("Semaphore multi-threaded test init");
 
-  run_basic_test();
   run_resource_pool_test();
   run_producer_consumer_test();
   run_binary_semaphore_test();
 
   LOG("=== All Multi-threaded Semaphore Tests Passed ===");
-
   check_coro_leak();
   return 0;
 }

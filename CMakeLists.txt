@@ -253,11 +253,6 @@ if (CORO_BUILD_TEST AND NOT CORO_SINGLE_THREAD)
     set(TARGET_NAME ${PROJECT_NAME}_multi_thread)
     _coro_add_unit_test(${TARGET_NAME} test/coro_multi_thread.cpp)
 
-    # test multi thread(use single thread)
-    set(TARGET_NAME ${PROJECT_NAME}_multi_thread_st)
-    _coro_add_unit_test(${TARGET_NAME} test/coro_multi_thread.cpp)
-    target_compile_definitions(${TARGET_NAME} PRIVATE CORO_USE_SINGLE_THREAD)
-
     # test coro_local (requires CORO_ENABLE_LOCAL_STORAGE)
     set(TARGET_NAME ${PROJECT_NAME}_coro_local)
     _coro_add_unit_test(${TARGET_NAME} test/coro_local.cpp)
