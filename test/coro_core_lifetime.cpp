@@ -117,6 +117,11 @@ using frame_parameter = retained_child_test::frame_owner;
 struct retaining_start_executor : executor_poll {
   std::function<void()> pending_;
 
+  // A same-named method on a custom executor must never bypass its dispatch policy.
+  bool can_inline_detach() const noexcept {
+    return true;
+  }
+
   void dispatch(std::function<void()> callback) override {
     pending_ = callback;
   }
@@ -131,6 +136,7 @@ void test_detach_queued_start_ownership() {
   for (bool discard : {false, true}) {
     retaining_start_executor selected;
     retaining_start_executor fallback;
+    ASSERT(selected.poll_one() == 0);  // Even on the driver thread, honor the dispatch override.
     int live = 0;
     bool completed = false;
     auto task = detached_start(frame_parameter{live}, selected, completed).bind_executor(selected);

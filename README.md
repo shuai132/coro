@@ -363,6 +363,9 @@ The built-in executors service both ready timers and posted tasks, so a continuo
 User callback targets are moved and destroyed outside queue locks, allowing captured resources to post work during cleanup.
 General queued callbacks reuse up to two empty `std::function<void()>` objects per thread, allocating on a miss and releasing the cache at thread exit.
 Captured resources are released immediately; this cache is independent of the optional frame cache. Large captures and queue growth may still allocate. With RTTI enabled, built-in coroutine continuations store just their handle; inline `dispatch()` calls also avoid this allocation.
+With RTTI enabled, `detach()` on the driving thread of an exact `executor_poll` or `executor_loop` starts the task
+without allocating a shared owner for the start callback. Queued starts, subclasses and custom executors keep
+the owning callback so that discarding the last copy releases an unstarted task.
 
 ### executor_loop
 

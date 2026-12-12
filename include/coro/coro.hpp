@@ -8,6 +8,9 @@
 #include <memory>
 #include <optional>
 #include <type_traits>
+#if defined(__cpp_rtti) || defined(_CPPRTTI)
+#include <typeinfo>
+#endif
 #include <utility>
 #include <variant>
 
@@ -15,6 +18,13 @@
 #include "coro/detail/resume.hpp"
 #include "coro/detail/shared_ptr.hpp"
 #include "executor.hpp"
+
+#if defined(__cpp_rtti) || defined(_CPPRTTI)
+#include "coro/detail/thread_support.hpp"
+#if CORO_DETAIL_HAS_STD_MUTEX
+#include "coro/executor_loop.hpp"
+#endif
+#endif
 
 #ifdef CORO_ENABLE_FRAME_CACHE
 #include "coro/detail/frame_cache.hpp"
@@ -457,26 +467,45 @@ struct awaitable {
     return current_coro_handle_.promise().executor_;
   }
 
+ private:
+  void start_detached() {
+    auto handle = std::exchange(current_coro_handle_, {});
+    if (!handle) {
+      return;
+    }
+    CORO_DEBUG_LIFECYCLE("awaitable: resume begin: %p, h: %p", this, handle.address());
+    handle.promise().detached_ = true;
+#if defined(CORO_DEBUG_ASYNC_STACK) && !defined(CORO_DISABLE_EXCEPTION)
+    handle.promise().awaitable_ = nullptr;
+#endif
+    if (handle.done()) {
+      handle.destroy();
+    } else {
+      handle.resume();
+    }
+    CORO_DEBUG_LIFECYCLE("awaitable: resume end: %p, h: %p", this, handle.address());
+  }
+
+ public:
   void detach(auto& executor) {
     auto* exec_to_use = current_coro_handle_.promise().executor_ ? current_coro_handle_.promise().executor_ : &executor;
-    auto owner = std::make_shared<awaitable<T>>(std::move(*this));
-    owner->current_coro_handle_.promise().executor_ = exec_to_use;
-    exec_to_use->dispatch([coro = std::move(owner)]() mutable {
-      auto handle = std::exchange(coro->current_coro_handle_, {});
-      if (!handle) {
+#if (defined(__cpp_rtti) || defined(_CPPRTTI)) && CORO_DETAIL_HAS_STD_MUTEX
+    // Only the exact built-ins guarantee inline dispatch here. A subclass can queue or reject it.
+    const auto& type = typeid(*exec_to_use);
+    if (type == typeid(executor_poll) || type == typeid(executor_loop)) {
+      if (auto* poll = dynamic_cast<executor_poll*>(exec_to_use); poll && poll->on_driver_thread()) {
+        // Keep the owner local: running the task may destroy the object that held it.
+        auto owner = std::move(*this);
+        owner.current_coro_handle_.promise().executor_ = exec_to_use;
+        owner.start_detached();
         return;
       }
-      CORO_DEBUG_LIFECYCLE("awaitable: resume begin: %p, h: %p", coro.get(), handle.address());
-      handle.promise().detached_ = true;
-#if defined(CORO_DEBUG_ASYNC_STACK) && !defined(CORO_DISABLE_EXCEPTION)
-      handle.promise().awaitable_ = nullptr;
+    }
 #endif
-      if (handle.done()) {
-        handle.destroy();
-      } else {
-        handle.resume();
-      }
-      CORO_DEBUG_LIFECYCLE("awaitable: resume end: %p, h: %p", coro.get(), handle.address());
+    auto owner = std::make_shared<awaitable<T>>(std::move(*this));
+    owner->current_coro_handle_.promise().executor_ = exec_to_use;
+    exec_to_use->dispatch([coro = std::move(owner)] {
+      coro->start_detached();
     });
   }
 

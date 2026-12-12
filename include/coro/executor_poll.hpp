@@ -14,6 +14,9 @@ namespace coro {
 
 class executor_poll : public executor_base {
  private:
+  template <typename>
+  friend struct awaitable;
+
   // Use distinct sentinels for an unbound executor and a thread that has never driven one.
   static constexpr auto no_driver = (std::numeric_limits<std::uintptr_t>::max)();
   inline static constinit thread_local std::uintptr_t driver_token_ = no_driver;

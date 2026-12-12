@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <vector>
 
 #include "coro.hpp"
@@ -28,8 +29,8 @@ async<int> leaf_value(int v) {
   co_return v + 1;
 }
 
-async<void> bench_nested_co_await(std::size_t iterations, int& sink) {
-  int acc = 0;
+async<void> bench_nested_co_await(std::size_t iterations, std::uint64_t& sink) {
+  std::uint64_t acc = 0;
   for (std::size_t i = 0; i < iterations; ++i) {
     acc += co_await leaf_value(static_cast<int>(i));
   }
@@ -56,9 +57,9 @@ async<void> bench_sleep_zero(std::size_t iterations) {
   }
 }
 
-async<void> bench_mutex_uncontended(std::size_t iterations, int& sink) {
+async<void> bench_mutex_uncontended(std::size_t iterations, std::uint64_t& sink) {
   mutex mtx;
-  int acc = 0;
+  std::uint64_t acc = 0;
   for (std::size_t i = 0; i < iterations; ++i) {
     auto guard = co_await mtx.scoped_lock();
     ++acc;
@@ -67,9 +68,9 @@ async<void> bench_mutex_uncontended(std::size_t iterations, int& sink) {
 }
 
 template <typename Channel>
-async<void> bench_channel_roundtrip(std::size_t iterations, int& sink) {
+async<void> bench_channel_roundtrip(std::size_t iterations, std::uint64_t& sink) {
   Channel ch(64);
-  int acc = 0;
+  std::uint64_t acc = 0;
   for (std::size_t i = 0; i < iterations; ++i) {
     co_await ch.send(static_cast<int>(i));
     auto val = co_await ch.recv();
@@ -92,8 +93,8 @@ async<void> bench_event_ready(std::size_t iterations) {
   }
 }
 
-async<void> bench_when_all_variadic(std::size_t iterations, int& sink) {
-  int acc = 0;
+async<void> bench_when_all_variadic(std::size_t iterations, std::uint64_t& sink) {
+  std::uint64_t acc = 0;
   for (std::size_t i = 0; i < iterations; ++i) {
     auto [a, b, c, d] = co_await when_all(leaf_value(1), leaf_value(2), leaf_value(3), leaf_value(4));
     acc += a + b + c + d;
@@ -101,8 +102,8 @@ async<void> bench_when_all_variadic(std::size_t iterations, int& sink) {
   sink = acc;
 }
 
-async<void> bench_when_all_vector(std::size_t iterations, int& sink) {
-  int acc = 0;
+async<void> bench_when_all_vector(std::size_t iterations, std::uint64_t& sink) {
+  std::uint64_t acc = 0;
   for (std::size_t i = 0; i < iterations; ++i) {
     std::vector<async<int>> tasks;
     tasks.reserve(4);
@@ -117,12 +118,12 @@ async<void> bench_when_all_vector(std::size_t iterations, int& sink) {
   sink = acc;
 }
 
-async<void> bench_async_scope(std::size_t iterations, int& sink) {
-  int acc = 0;
+async<void> bench_async_scope(std::size_t iterations, std::uint64_t& sink) {
+  std::uint64_t acc = 0;
   async_scope_st scope;
   for (std::size_t i = 0; i < iterations; ++i) {
     for (int k = 0; k < 4; ++k) {
-      co_await scope.spawn_local([](int& total) -> async<void> {
+      co_await scope.spawn_local([](std::uint64_t& total) -> async<void> {
         ++total;
         co_return;
       }(acc));
@@ -149,7 +150,12 @@ void drive_coro(CoroFn&& fn) {
 int main(int argc, char** argv) {
   std::size_t scale = 100000;
   if (argc > 1) {
-    long parsed = std::strtol(argv[1], nullptr, 10);
+    const auto parsed = std::strtoll(argv[1], nullptr, 10);
+    // leaf_value adds one to an int index. Keep every input and result representable.
+    if (parsed > (std::numeric_limits<int>::max)()) {
+      std::fprintf(stderr, "scale exceeds the range of int\n");
+      return 1;
+    }
     if (parsed > 0) {
       scale = static_cast<std::size_t>(parsed);
     }
@@ -161,14 +167,18 @@ int main(int argc, char** argv) {
   std::printf("=== coro microbench (default, scale=%zu) ===\n", scale);
 #endif
 
-  volatile int sink = 0;
-  int local_sink = 0;
+  volatile std::uint64_t sink = 0;
+  std::uint64_t local_sink = 0;
 
   run_bench("nested co_await", scale, [&](std::size_t n) {
     drive_coro([&] {
       return bench_nested_co_await(n, local_sink);
     });
   });
+  const auto count = static_cast<std::uint64_t>(scale);
+  if (local_sink != count * (count + 1) / 2) {
+    std::abort();
+  }
   sink = local_sink;
 
   run_bench("executor_poll post+poll", scale, bench_executor_post_poll);
@@ -191,6 +201,9 @@ int main(int argc, char** argv) {
       return bench_channel_roundtrip<channel_st<int>>(n, local_sink);
     });
   });
+  if (local_sink != count * (count - 1) / 2) {
+    std::abort();
+  }
   sink = local_sink;
 
   run_bench("channel_mt send+recv", scale, [&](std::size_t n) {
@@ -198,6 +211,9 @@ int main(int argc, char** argv) {
       return bench_channel_roundtrip<channel_mt<int>>(n, local_sink);
     });
   });
+  if (local_sink != count * (count - 1) / 2) {
+    std::abort();
+  }
   sink = local_sink;
 
   run_bench("wait_group await_ready (ready)", scale, [&](std::size_t n) {

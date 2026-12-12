@@ -132,6 +132,34 @@ void test_frame_cache_prefers_exact_size() {
 }
 #endif
 
+#if defined(__cpp_rtti) || defined(_CPPRTTI)
+template <typename EXECUTOR>
+void test_inline_detach_allocation() {
+  EXECUTOR target;
+  executor_poll fallback;
+  ASSERT(target.poll_one() == 0);
+  for (bool stopped : {false, true}) {
+    if (stopped) {
+      target.stop();
+    }
+    bool completed = false;
+    auto start = [](executor& expected, bool& done) -> async<void> {
+      ASSERT(co_await current_executor() == &expected);
+      done = true;
+    };
+    auto task = start(target, completed).bind_executor(target);
+    {
+      test_alloc_hook::scoped_guard guard;
+      test_alloc_hook::current.count_enabled = true;
+      task.detach(fallback);
+      ASSERT(test_alloc_hook::current.count == 0);
+    }
+    ASSERT(completed && !task.current_coro_handle_);
+    check_coro_leak();
+  }
+}
+#endif
+
 void test_repeated_post_reuses_callback_storage() {
   std::thread worker([] {
     executor_poll exec;
@@ -1456,6 +1484,10 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
   test_notification_observes_submission();
 #ifndef CORO_DISABLE_EXCEPTION
   test_alloc_hook_scope();
+#if defined(__cpp_rtti) || defined(_CPPRTTI)
+  test_inline_detach_allocation<executor_poll>();
+  test_inline_detach_allocation<executor_loop>();
+#endif
   test_repeated_post_reuses_callback_storage();
   test_failed_timer_cleanup_reenters_executor<executor_poll>();
   test_failed_timer_cleanup_reenters_executor<executor_poll>(1);
