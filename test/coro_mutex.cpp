@@ -1,16 +1,11 @@
 /// config debug
 #define CORO_DEBUG_PROMISE_LEAK
-// #define CORO_DISABLE_EXCEPTION
 #include <memory>
-#include <thread>
 
-#include "log.h"
-// #define CORO_DEBUG_LEAK_LOG LOG
-// #define CORO_DEBUG_LIFECYCLE LOG
-
-#include "TimeCount.hpp"
 #include "assert_def.h"
 #include "coro.hpp"
+#include "log.h"
+#include "test_helpers.hpp"
 #include "utils.hpp"
 
 using namespace coro;
@@ -49,102 +44,37 @@ void mutex_guard_reentrant_destruction_test() {
   check_coro_leak();
 }
 
-async<void> mutex_test_task(coro::mutex& mtx, const char* name, int sleep_ms) {
-  LOG("Task %s: attempting to acquire lock", name);
-  {
-    auto guard = co_await mtx.scoped_lock();
-    LOG("Task %s: acquired lock", name);
-
-    // Simulate some work holding the lock
-    TimeCount t;
-    co_await sleep(std::chrono::milliseconds(sleep_ms));
-    LOG("Task %s: finished work after %d ms", name, (int)t.elapsed());
-
-    // Lock is released automatically when guard goes out of scope
-  }
-  LOG("Task %s: released lock", name);
-}
-
 async<void> mutex_test_sequential_tasks() {
   coro::mutex mtx;
-
-  // Test with sequential acquisition of the lock
-  LOG("Sequential mutex test: starting...");
-
-  // Run task A
-  {
-    auto guard = co_await mtx.scoped_lock();
-    LOG("Task A: acquired lock");
-    co_await sleep(10ms);
-    LOG("Task A: finished work");
-    ASSERT(mtx.is_locked());
-  }
-  LOG("Task A: released lock");
   ASSERT(!mtx.is_locked());
 
-  // Run task B
+  // RAII auto-unlock
+  {
+    auto guard = co_await mtx.scoped_lock();
+    ASSERT(mtx.is_locked());
+    co_await sleep(0ms);
+    ASSERT(mtx.is_locked());
+  }
+  ASSERT(!mtx.is_locked());
+
+  // Manual lock/unlock
   {
     co_await mtx.lock();
-    LOG("Task B: acquired lock");
-    co_await sleep(10ms);
-    LOG("Task B: finished work");
     ASSERT(mtx.is_locked());
+    co_await sleep(0ms);
     mtx.unlock();
     ASSERT(!mtx.is_locked());
   }
-  LOG("Task B: released lock");
 
-  // Run task C
+  // Explicit guard.unlock()
   {
     auto guard = co_await mtx.scoped_lock();
-    LOG("Task C: acquired lock");
-    co_await sleep(10ms);
-    LOG("Task C: finished work");
+    ASSERT(mtx.is_locked());
     guard.unlock();
     ASSERT(!mtx.is_locked());
   }
-  LOG("Task C: released lock");
-
-  LOG("Sequential mutex test: completed");
-}
-
-async<void> mutex_test_concurrent_tasks() {
-  coro::mutex mtx;
-
-  auto* exec = co_await current_executor();
-  exec->post([] {
-    // A busy loop can make the parent's timer ready before the last worker finishes.
-    std::this_thread::sleep_for(250ms);
-  });
-
-  co_await when_all(mutex_test_task(mtx, "A", 10), mutex_test_task(mtx, "B", 10), mutex_test_task(mtx, "C", 10));
   ASSERT(!mtx.is_locked());
-  LOG("All concurrent mutex test tasks completed");
-}
-
-async<void> mutex_basic_test() {
-  coro::mutex mtx;
-
-  // Initially unlocked
-  ASSERT(!mtx.is_locked());
-  LOG("Mutex initially unlocked: OK");
-
-  // Acquire the lock using RAII-style guard
-  {
-    auto guard = co_await mtx.scoped_lock();
-    LOG("Mutex acquired: OK");
-
-    // Do a small amount of work while holding the lock
-    co_await sleep(10ms);
-    LOG("Work completed with lock held: OK");
-
-    // The lock is automatically released when guard goes out of scope
-  }
-  LOG("Mutex unlocked automatically when guard went out of scope: OK");
-
-  // At this point, the lock should be unlocked
-  ASSERT(!mtx.is_locked());
-  LOG("Mutex finally unlocked: OK");
+  LOG("Sequential mutex test: OK");
 }
 
 async<void> mutex_scheduled_waiter(coro::mutex& mtx, int& step) {
@@ -154,72 +84,61 @@ async<void> mutex_scheduled_waiter(coro::mutex& mtx, int& step) {
   co_return;
 }
 
-async<void> mutex_unlock_schedules_waiter_test() {
-  LOG("Mutex unlock schedules waiter test: starting...");
-
+void mutex_unlock_schedules_waiter_test() {
+  executor_poll exec;
   coro::mutex mtx;
   int step = 0;
-  auto guard = co_await mtx.scoped_lock();
 
-  co_await spawn_local(mutex_scheduled_waiter(mtx, step));
-  ASSERT(step == 0);
+  auto driver = [](coro::mutex& m, int& st) -> async<void> {
+    auto guard = co_await m.scoped_lock();
+    co_await spawn_local(mutex_scheduled_waiter(m, st));
+    ASSERT(st == 0);
+    guard.unlock();
+    // Unlock must schedule the waiter on the executor rather than resuming inline.
+    ASSERT(st == 0);
+    st = 1;
+  }(mtx, step);
 
-  auto* exec = co_await current_executor();
-  exec->post([] {
-    std::this_thread::sleep_for(20ms);
-  });
-  guard.unlock();
-  ASSERT(step == 0);
-
-  step = 1;
-  auto deadline = std::chrono::steady_clock::now() + 5s;
-  while (step != 2) {
-    ASSERT(std::chrono::steady_clock::now() < deadline);
-    co_await sleep(1ms);
+  spawn(exec, std::move(driver));
+  while (exec.poll_one() > 0) {
   }
-
+  ASSERT(step == 2);
+  ASSERT(!mtx.is_locked());
+  check_coro_leak();
   LOG("Mutex unlock schedules waiter test: OK");
 }
 
-async<void> mutex_race_condition_test() {
+async<void> mutex_contention_test() {
   coro::mutex mtx;
+  int active = 0;
+  int max_active = 0;
   int shared_counter = 0;
-  auto increment_task = [&mtx, &shared_counter](const char* name, int increments) -> async<void> {
-    TimeCount t;
-    LOG("increment_task %s: begin", name);
-    for (int i = 0; i < increments; ++i) {
-      {
-        auto guard = co_await mtx.scoped_lock();
-        // Critical section
-        int temp = shared_counter;
-        TimeCount tt;
-        co_await sleep(1ms);  // Small delay to increase chance of race condition if not properly locked
-        shared_counter = temp + 1;
-        LOG("increment_task %s: i:%d, sleep elapsed: %d ms", name, i, (int)tt.elapsed());  // Some platform will slow
-        // Lock is released automatically when guard goes out of scope
+
+  auto worker = [](coro::mutex& m, int& act, int& max_act, int& counter, int iterations) -> async<void> {
+    for (int i = 0; i < iterations; ++i) {
+      auto guard = co_await m.scoped_lock();
+      ++act;
+      if (act > max_act) {
+        max_act = act;
       }
+      ASSERT(act == 1);
+      int observed = counter;
+      // Yield back to the executor while holding the lock to force contention.
+      co_await sleep(0ms);
+      ASSERT(act == 1);
+      counter = observed + 1;
+      --act;
     }
-    LOG("increment_task %s: end: %d ms", name, (int)t.elapsed());
   };
 
-  // Run multiple tasks concurrently that increment the counter
-  TimeCount t;
-  auto a = increment_task("A", 10).with_callback([&] {
-    LOG("finish increment_task 1 after: %d", (int)t.elapsed());
-  });
-  auto b = increment_task("B", 10).with_callback([&] {
-    LOG("finish increment_task 2 after: %d", (int)t.elapsed());
-  });
-  auto c = increment_task("C", 10).with_callback([&] {
-    LOG("finish increment_task 3 after: %d", (int)t.elapsed());
-  });
+  co_await when_all(worker(mtx, active, max_active, shared_counter, 15), worker(mtx, active, max_active, shared_counter, 15),
+                    worker(mtx, active, max_active, shared_counter, 15));
 
-  // Wait for all tasks to complete
-  co_await when_all(std::move(a), std::move(b), std::move(c));
-
-  LOG("Race condition test: shared_counter: %d, %d ms", shared_counter, (int)t.elapsed());
-  ASSERT(shared_counter == 30);
-  LOG("Race condition test passed: OK");
+  ASSERT(!mtx.is_locked());
+  ASSERT(active == 0);
+  ASSERT(max_active == 1);
+  ASSERT(shared_counter == 45);
+  LOG("Mutex contention test: OK");
 }
 
 async<void> mutex_guard_move_test() {
@@ -236,47 +155,19 @@ async<void> mutex_guard_move_test() {
 }
 
 async<void> run_all_tests() {
-  {
-    co_await mutex_guard_move_test();
-    LOG("Guard move test completed");
-  }
-  {
-    // Run basic functionality test first
-    co_await mutex_basic_test();
-    LOG("Basic test completed");
-  }
-
-  {
-    // Run sequential test
-    co_await mutex_test_sequential_tasks();
-    LOG("Sequential test completed");
-  }
-
-  {
-    // Run race condition test
-    co_await mutex_race_condition_test();
-    LOG("Race condition test completed");
-  }
-
-  {
-    co_await mutex_unlock_schedules_waiter_test();
-    LOG("Unlock scheduling test completed");
-  }
-
-  {
-    co_await mutex_test_concurrent_tasks();
-    LOG("Concurrent test completed");
-  }
+  co_await mutex_guard_move_test();
+  co_await mutex_test_sequential_tasks();
+  co_await mutex_contention_test();
 }
 
 int main() {
   LOG("Mutex test init");
   mutex_guard_reentrant_destruction_test();
+  mutex_unlock_schedules_waiter_test();
   executor_loop executor;
   run_all_tests().detach(executor, [&] {
     executor.stop();
   });
-  LOG("loop...");
   executor.run_loop();
   check_coro_leak();
   return 0;

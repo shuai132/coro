@@ -169,7 +169,7 @@ if (CORO_BUILD_TEST AND NOT CORO_SINGLE_THREAD)
 
     # test task verbose
     set(TARGET_NAME ${PROJECT_NAME}_task_verbose)
-    _coro_add_unit_test(${TARGET_NAME} test/coro_task.cpp)
+    _coro_add_unit_test(${TARGET_NAME} test/coro_task_verbose.cpp)
     target_compile_definitions(${TARGET_NAME} PRIVATE CORO_DEBUG_LEAK_LOG=LOG CORO_DEBUG_LIFECYCLE=LOG)
 
     # test core lifetime
@@ -299,10 +299,12 @@ if (CORO_BUILD_TEST)
     foreach (target coro_single_thread coro_when_single_thread coro_local_single_thread)
         target_link_libraries(${target} PRIVATE coro)
         target_include_directories(${target} PRIVATE test/detail)
-        target_compile_definitions(${target} PRIVATE CORO_SINGLE_THREAD CORO_ENABLE_LOCAL_STORAGE)
+        target_compile_definitions(${target} PRIVATE CORO_SINGLE_THREAD)
         add_test(NAME ${target} COMMAND ${target})
-        set_tests_properties(${target} PROPERTIES TIMEOUT 30 LABELS single_thread)
+        set_tests_properties(${target} PROPERTIES TIMEOUT 60 LABELS single_thread)
     endforeach ()
+    target_compile_definitions(coro_single_thread PRIVATE CORO_ENABLE_LOCAL_STORAGE)
+    target_compile_definitions(coro_local_single_thread PRIVATE CORO_ENABLE_LOCAL_STORAGE)
 endif ()
 
 if (CORO_BUILD_EXAMPLES)

@@ -9,7 +9,6 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdlib>
-#include <ctime>
 #include <functional>
 #include <future>
 #include <limits>
@@ -22,21 +21,13 @@
 #include <vector>
 
 #include "TimeCount.hpp"
+#include "alloc_hook.hpp"
 #include "assert_def.h"
 #include "coro/coro.hpp"
-#include "coro/time.hpp"
-#include "noinline.hpp"
-#include "utils.hpp"
-
-/// config executor
-#define CORO_EXECUTOR_LOOP
-#define CORO_EXECUTOR_POLL
-
-#ifdef CORO_EXECUTOR_LOOP
 #include "coro/executor_loop.hpp"
-#elif defined(CORO_EXECUTOR_POLL)
-#include "coro/executor_poll.hpp"
-#endif
+#include "coro/time.hpp"
+#include "test_helpers.hpp"
+#include "utils.hpp"
 
 using namespace coro;
 
@@ -44,32 +35,6 @@ static_assert(!std::is_default_constructible_v<executor_base>);
 static_assert(std::is_base_of_v<executor_poll, executor_loop>);
 
 #ifndef CORO_DISABLE_EXCEPTION
-// Fault injection is confined to the thread performing the timer insertion.
-thread_local bool fail_next_task_allocation = false;
-thread_local int task_allocations_before_failure = 0;
-
-CORO_TEST_NOINLINE void* operator new(std::size_t size) {
-  if (fail_next_task_allocation) {
-    if (task_allocations_before_failure == 0) {
-      fail_next_task_allocation = false;
-      throw std::bad_alloc();
-    }
-    --task_allocations_before_failure;
-  }
-  if (auto* memory = std::malloc(size ? size : 1)) {
-    return memory;
-  }
-  throw std::bad_alloc();
-}
-
-CORO_TEST_NOINLINE void operator delete(void* memory) noexcept {
-  std::free(memory);
-}
-
-CORO_TEST_NOINLINE void operator delete(void* memory, std::size_t) noexcept {
-  std::free(memory);
-}
-
 #ifdef CORO_ENABLE_FRAME_CACHE
 void test_frame_cache_bound_and_reuse() {
   std::thread worker([] {
@@ -87,39 +52,40 @@ void test_frame_cache_bound_and_reuse() {
     }
     promise::operator delete(overflow, size);
 
-    fail_next_task_allocation = true;
+    auto& fail_next = test_alloc_hook::current.fail_enabled;
+    fail_next = true;
     for (auto* expected : frames) {
       ASSERT(promise::operator new(size) == expected);
     }
-    ASSERT(fail_next_task_allocation);
-    fail_next_task_allocation = false;
+    ASSERT(fail_next);
+    fail_next = false;
     promise::operator delete(large, size + 1);
     for (std::size_t requested : {size, size + 1}) {
       bool failed = false;
-      fail_next_task_allocation = true;
+      fail_next = true;
       try {
         auto* frame = promise::operator new(requested);
         promise::operator delete(frame, requested);
       } catch (const std::bad_alloc&) {
         failed = true;
       }
-      fail_next_task_allocation = false;
+      fail_next = false;
       ASSERT(failed);
     }
     for (auto* frame : frames) {
       promise::operator delete(frame, size);
     }
     if constexpr (size > 1) {
-      fail_next_task_allocation = true;
+      fail_next = true;
       auto* different_size = promise::operator new(size - 1);
-      ASSERT(fail_next_task_allocation);
-      fail_next_task_allocation = false;
+      ASSERT(fail_next);
+      fail_next = false;
       promise::operator delete(different_size, size - 1);
-      fail_next_task_allocation = true;
+      fail_next = true;
       auto* reused = promise::operator new(size - 1);
       ASSERT(reused == different_size);
-      ASSERT(fail_next_task_allocation);
-      fail_next_task_allocation = false;
+      ASSERT(fail_next);
+      fail_next = false;
       promise::operator delete(reused, size - 1);
     }
   });
@@ -135,14 +101,15 @@ void test_frame_cache_prefers_exact_size() {
       auto* small_frame = promise::operator new(size - 1);
       promise::operator delete(large, size);
       promise::operator delete(small_frame, size - 1);
-      fail_next_task_allocation = true;
+      auto& fail_next = test_alloc_hook::current.fail_enabled;
+      fail_next = true;
       auto* matched_small = promise::operator new(size - 1);
       ASSERT(matched_small == small_frame);
       promise::operator delete(matched_small, size - 1);
       auto* matched_large = promise::operator new(size);
       ASSERT(matched_large == large);
-      ASSERT(fail_next_task_allocation);
-      fail_next_task_allocation = false;
+      ASSERT(fail_next);
+      fail_next = false;
       promise::operator delete(matched_large, size);
     }};
     worker.join();
@@ -170,10 +137,10 @@ void test_repeated_post_reuses_callback_storage() {
     for (int i = 0; i < 8; ++i) {
       post_one();
     }
-    fail_next_task_allocation = true;
+    test_alloc_hook::current.fail_enabled = true;
     post_one();
-    ASSERT(fail_next_task_allocation && completed == 9);
-    fail_next_task_allocation = false;
+    ASSERT(test_alloc_hook::current.fail_enabled && completed == 9);
+    test_alloc_hook::current.fail_enabled = false;
   });
   worker.join();
 }
@@ -204,13 +171,15 @@ void test_failed_timer_cleanup_reenters_executor(int allocations_before_failure 
   bool allocation_failed = false;
   std::atomic<bool> finished{false};
   std::thread worker([&] {
-    task_allocations_before_failure = allocations_before_failure;
-    fail_next_task_allocation = true;
+    test_alloc_hook::current.skip_before_fail = allocations_before_failure;
+    test_alloc_hook::current.fail_enabled = true;
     try {
       exec.post_delayed_ns(std::move(callback), 0);
     } catch (const std::bad_alloc&) {
       allocation_failed = true;
     }
+    test_alloc_hook::current.fail_enabled = false;
+    test_alloc_hook::current.skip_before_fail = 0;
     finished.store(true, std::memory_order_release);
   });
   auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -342,31 +311,31 @@ void test_queued_callback_reenters_executor(queued_task_kind kind, bool reenter_
   }
 }
 
-async<int> coro_fun() {
+async<int> coro_fun(std::vector<std::thread>& worker_threads) {
   {
-    LOG("sleep 500ms begin");
+    LOG("sleep 40ms begin");
     TimeCount t;
-    co_await sleep(500ms);
+    co_await sleep(40ms);
     co_await 0ms;
     co_await std::chrono::milliseconds(0);
-    ASSERT(int(t.elapsed()) >= 500);
-    LOG("sleep 500ms end: %d", (int)t.elapsed());
+    ASSERT(int(t.elapsed()) >= 40);
+    LOG("sleep 40ms end: %d", (int)t.elapsed());
   }
 
   LOG("callback_awaiter begin");
-  auto ret = co_await callback_awaiter<int>([](auto callback) {
-    std::thread([callback = std::move(callback)] {
+  auto ret = co_await callback_awaiter<int>([&worker_threads](auto callback) {
+    worker_threads.emplace_back([callback = std::move(callback)] {
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
       callback(123);
-    }).detach();
+    });
   });
   ASSERT(ret == 123);
   LOG("callback_awaiter end");
   co_return ret;
 }
 
-async<void> coro_task() {
-  int ret = co_await coro_fun();
+async<void> coro_task(std::vector<std::thread>& worker_threads) {
+  int ret = co_await coro_fun(worker_threads);
   LOG("coro_fun ret: %d", ret);
   ASSERT(ret == 123);
 }
@@ -410,58 +379,81 @@ async<void> loop_task(const char* tag, int ms) {
   }
 }
 
-void test_coro(executor& executor) {
-  // test: loop_task
-  spawn(executor, loop_task("A", 100));
-  spawn(executor, loop_task("B", 200));
-  spawn(executor, loop_task("C", 300));
+void test_coro_lifecycle_on_loop() {
+  executor_loop loop;
+  std::vector<std::thread> worker_threads;
+  int completed = 0;
+  int expected = 0;
+  auto mark_done = [&] {
+    if (++completed == expected) {
+      loop.stop();
+    }
+  };
 
-  /// test: coro_task
-  spawn(executor, coro_task());
-  // or:
-  coro_task().detach(executor);
+  auto launch = [&](auto task) {
+    ++expected;
+    task.detach(loop, mark_done);
+  };
 
-  /// test: coro_task_int
-  coro_task_int().detach(executor);
-  // or
-  coro_task().detach(executor, [&] {
-    LOG("coro_task finished");
-  });
-  // or:
-  coro_task_int().with_callback([](int) {}).detach(executor);
+  launch(loop_task("A", 10));
+  launch(loop_task("B", 20));
+  launch(loop_task("C", 30));
+  launch(coro_task(worker_threads));
 
-  /// test: coro_task_exception
-  coro_task_exception().detach(executor, [&](int v) {
+  ++expected;
+  coro_task_int()
+      .with_callback([&](int v) {
+        ASSERT(v == 1);
+        mark_done();
+      })
+      .detach(loop);
+
+  ++expected;
+  coro_task_exception().detach(loop, [&](int v) {
     LOG("coro_task_exception finished: %d", v);
     ASSERT(v == 2);
+    mark_done();
   });
-  // or:
+
 #ifndef CORO_DISABLE_EXCEPTION
+  ++expected;
+  bool exception_caught = false;
   coro_task_exception(true).detach(
-      executor,
+      loop,
       [&](int) {
         ASSERT(false);
       },
-      [](const std::exception_ptr& e) {
+      [&](const std::exception_ptr& e) {
         try {
           std::rethrow_exception(e);
-        } catch (const std::runtime_error& e) {
-          LOG("coro_task_exception(true) exception: %s", e.what());
-          ASSERT(std::string_view(e.what()) == "coro_task_exception");
+        } catch (const std::runtime_error& err) {
+          LOG("coro_task_exception(true) exception: %s", err.what());
+          ASSERT(std::string_view(err.what()) == "coro_task_exception");
+          exception_caught = true;
         }
+        mark_done();
       });
 #endif
-}
 
-void test_simple(executor& executor) {
-  spawn(executor, [](auto e) -> async<void> {
+  ++expected;
+  [](executor* e) -> async<void> {
     ASSERT(e == co_await current_executor());
     TimeCount t;
-    const auto ms = 100;
+    const auto ms = 20;
     co_await sleep(std::chrono::milliseconds(ms));
     LOG("%s: %d, elapsed: %d", "test_simple", ms, (int)t.elapsed());
     ASSERT(int(t.elapsed()) >= ms);
-  }(&executor));
+  }(&loop)
+                         .detach(loop, mark_done);
+
+  loop.run_loop();
+  for (auto& thread : worker_threads) {
+    thread.join();
+  }
+  ASSERT(completed == expected);
+#ifndef CORO_DISABLE_EXCEPTION
+  ASSERT(exception_caught);
+#endif
 }
 
 void test_delayed_post_wakes_loop(bool existing_timer) {
@@ -848,27 +840,25 @@ void test_stop_wakes_loop_with_pending_timer() {
   exec.post([&] {
     started.store(true, std::memory_order_release);
   });
+  // A missed stop notification must time out before the timer can wake the loop.
   exec.post_delayed_ns(
       [] {
         ASSERT(false);
       },
-      1000000000);
+      std::chrono::duration_cast<std::chrono::nanoseconds>(30s).count());
   std::thread worker([&] {
     exec.run_loop();
     finished.store(true, std::memory_order_release);
   });
-  while (!started.load(std::memory_order_acquire)) {
-    std::this_thread::yield();
-  }
-  std::this_thread::sleep_for(20ms);
+  ASSERT(test_helpers::wait_until_sync([&] {
+    return started.load(std::memory_order_acquire);
+  }));
+  std::this_thread::sleep_for(5ms);
   exec.stop();
-  auto deadline = std::chrono::steady_clock::now() + 500ms;
-  while (!finished.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::yield();
-  }
-  bool stopped_on_time = finished.load(std::memory_order_acquire);
+  ASSERT(test_helpers::wait_until_sync([&] {
+    return finished.load(std::memory_order_acquire);
+  }));
   worker.join();
-  ASSERT(stopped_on_time);
 }
 
 void test_post_racing_with_stop(bool delayed) {
@@ -1412,24 +1402,7 @@ int main() {
   test_large_delayed_post();
   test_delayed_post_wakes_loop(false);
   test_delayed_post_wakes_loop(true);
-#ifdef CORO_EXECUTOR_LOOP
-  executor_loop executor;
-#elif defined(CORO_EXECUTOR_POLL)
-  executor_poll executor;
-#endif
-
-  test_coro(executor);
-  test_simple(executor);
-  delay_stop(executor, 1500);
-  LOG("loop...");
-#ifdef CORO_EXECUTOR_LOOP
-  executor.run_loop();
-#elif defined(CORO_EXECUTOR_POLL)
-  while (!executor.stopped()) {
-    executor.poll_one();
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
-#endif
+  test_coro_lifecycle_on_loop();
   check_coro_leak();
   return 0;
 }

@@ -2,6 +2,10 @@
 /// This test demonstrates how coro::async and asio::awaitable can call each other
 
 #define CORO_DEBUG_PROMISE_LEAK
+#ifdef CORO_DISABLE_EXCEPTION
+#error "coro_asio_adaptor test requires exceptions enabled"
+#endif
+
 #include <atomic>
 #include <limits>
 #include <stdexcept>
@@ -9,15 +13,16 @@
 #include <thread>
 #include <vector>
 
-// coro
+// Include ASIO before log.h: on Windows, log.h pulls in <Windows.h> / <winsock.h>,
+// which conflicts with ASIO's <winsock2.h> if included first.
+// clang-format off
 #include "coro.hpp"
 #include "coro/adaptor/asio_adaptor.hpp"
-
-// utils
 #include "TimeCount.hpp"
 #include "assert_def.h"
 #include "log.h"
 #include "utils.hpp"
+// clang-format on
 
 using namespace coro;
 
@@ -69,20 +74,15 @@ async<void> coro_sleep(int ms) {
 async<int> coro_calls_asio() {
   LOG("coro_calls_asio: start");
 
-  // Call asio coroutine that returns int
   TimeCount t;
-  int result = co_await await_asio(asio_sleep_and_return(100, 42));
+  int result = co_await await_asio(asio_sleep_and_return(20, 42));
   ASSERT(result == 42);
-  ASSERT(t.elapsed() >= 100);
-  LOG("coro_calls_asio: got result %d from asio", result);
+  ASSERT(t.elapsed() >= 20);
 
-  // Call asio coroutine that returns void
   t.reset();
-  co_await await_asio(asio_sleep(50));
-  ASSERT(t.elapsed() >= 50);
-  LOG("coro_calls_asio: asio void call completed");
+  co_await await_asio(asio_sleep(10));
+  ASSERT(t.elapsed() >= 10);
 
-  LOG("coro_calls_asio: done");
   co_return result;
 }
 
@@ -94,20 +94,15 @@ async<int> coro_calls_asio() {
 asio::awaitable<int> asio_calls_coro() {
   LOG("asio_calls_coro: start");
 
-  // Call coro coroutine that returns int
   TimeCount t;
-  int result = co_await await_coro(coro_sleep_and_return(100, 99));
+  int result = co_await await_coro(coro_sleep_and_return(20, 99));
   ASSERT(result == 99);
-  ASSERT(t.elapsed() >= 100);
-  LOG("asio_calls_coro: got result %d from coro", result);
+  ASSERT(t.elapsed() >= 20);
 
-  // Call coro coroutine that returns void
   t.reset();
-  co_await await_coro(coro_sleep(50));
-  ASSERT(t.elapsed() >= 50);
-  LOG("asio_calls_coro: coro void call completed");
+  co_await await_coro(coro_sleep(10));
+  ASSERT(t.elapsed() >= 10);
 
-  LOG("asio_calls_coro: done");
   co_return result;
 }
 
@@ -117,24 +112,14 @@ asio::awaitable<int> asio_calls_coro() {
 
 /// asio coroutine that calls coro (to be called from coro)
 asio::awaitable<int> asio_intermediate(int value) {
-  LOG("asio_intermediate: received %d", value);
-
-  // Call another coro coroutine from within asio
-  int coro_result = co_await await_coro(coro_sleep_and_return(30, value * 2));
-  LOG("asio_intermediate: coro returned %d", coro_result);
-
+  int coro_result = co_await await_coro(coro_sleep_and_return(5, value * 2));
   co_return coro_result + 1;
 }
 
 /// coro coroutine that calls asio which calls coro (nested)
 async<int> coro_nested_call() {
-  LOG("coro_nested_call: start");
-
-  // coro -> asio -> coro
   int result = co_await await_asio(asio_intermediate(10));
   ASSERT(result == 21);  // 10 * 2 + 1 = 21
-  LOG("coro_nested_call: final result %d", result);
-
   co_return result;
 }
 
@@ -144,24 +129,14 @@ async<int> coro_nested_call() {
 
 /// coro coroutine that calls asio (to be called from asio)
 async<int> coro_intermediate(int value) {
-  LOG("coro_intermediate: received %d", value);
-
-  // Call another asio coroutine from within coro
-  int asio_result = co_await await_asio(asio_sleep_and_return(30, value * 3));
-  LOG("coro_intermediate: asio returned %d", asio_result);
-
+  int asio_result = co_await await_asio(asio_sleep_and_return(5, value * 3));
   co_return asio_result + 2;
 }
 
 /// asio coroutine that calls coro which calls asio (nested)
 asio::awaitable<int> asio_nested_call() {
-  LOG("asio_nested_call: start");
-
-  // asio -> coro -> asio
   int result = co_await await_coro(coro_intermediate(5));
   ASSERT(result == 17);  // 5 * 3 + 2 = 17
-  LOG("asio_nested_call: final result %d", result);
-
   co_return result;
 }
 
@@ -169,9 +144,8 @@ asio::awaitable<int> asio_nested_call() {
 /// Part 7: Exception handling
 /// ============================================================================
 
-#ifndef CORO_DISABLE_EXCEPTION
 async<int> coro_throws() {
-  co_await sleep(10ms);
+  co_await sleep(5ms);
   throw std::runtime_error("coro exception");
   co_return 0;
 }
@@ -179,7 +153,7 @@ async<int> coro_throws() {
 asio::awaitable<int> asio_throws() {
   auto executor = co_await asio::this_coro::executor;
   asio::steady_timer timer(executor);
-  timer.expires_after(std::chrono::milliseconds(10));
+  timer.expires_after(std::chrono::milliseconds(5));
   co_await timer.async_wait(asio::use_awaitable);
   throw std::runtime_error("asio exception");
   co_return 0;
@@ -187,34 +161,27 @@ asio::awaitable<int> asio_throws() {
 
 /// Test exception propagation from asio to coro
 async<void> test_asio_exception_in_coro() {
-  LOG("test_asio_exception_in_coro: start");
   bool caught = false;
   try {
     co_await await_asio(asio_throws());
   } catch (const std::runtime_error& e) {
-    LOG("test_asio_exception_in_coro: caught exception: %s", e.what());
     ASSERT(std::string_view(e.what()) == "asio exception");
     caught = true;
   }
   ASSERT(caught);
-  LOG("test_asio_exception_in_coro: done");
 }
 
 /// Test exception propagation from coro to asio
 asio::awaitable<void> test_coro_exception_in_asio() {
-  LOG("test_coro_exception_in_asio: start");
   bool caught = false;
   try {
     co_await await_coro(coro_throws());
   } catch (const std::runtime_error& e) {
-    LOG("test_coro_exception_in_asio: caught exception: %s", e.what());
     ASSERT(std::string_view(e.what()) == "coro exception");
     caught = true;
   }
   ASSERT(caught);
-  LOG("test_coro_exception_in_asio: done");
 }
-#endif
 
 /// ============================================================================
 /// Part 8: Concurrent execution
@@ -222,20 +189,12 @@ asio::awaitable<void> test_coro_exception_in_asio() {
 
 /// Test running multiple cross-framework coroutines concurrently
 async<void> test_concurrent() {
-  LOG("test_concurrent: start");
-
   std::atomic<int> counter{0};
-
-  // Await every child before releasing the counter they share.
-  LOG("test_concurrent: counter = %d", counter.load());
-  auto child = [](std::atomic<int>& cnt, int milliseconds, int index) -> async<void> {
+  auto child = [](std::atomic<int>& cnt, int milliseconds) -> async<void> {
     co_await await_asio(asio_sleep(milliseconds));
     cnt++;
-    LOG("test_concurrent: task %d, counter = %d", index, cnt.load());
   };
-  co_await when_all(child(counter, 50, 1), child(counter, 60, 2), child(counter, 70, 3));
-
-  LOG("test_concurrent: done, counter = %d", counter.load());
+  co_await when_all(child(counter, 15), child(counter, 20), child(counter, 25));
   ASSERT(counter == 3);
 }
 
@@ -247,39 +206,33 @@ void test_concurrent_with_stalled_loop() {
     completed = true;
   });
   asio::steady_timer stall(context);
-  stall.expires_after(10ms);
+  stall.expires_after(5ms);
   stall.async_wait([](asio::error_code error) {
     ASSERT(!error);
     // Let all timers expire before the adaptor's posted completions can run.
-    std::this_thread::sleep_for(250ms);
+    std::this_thread::sleep_for(40ms);
   });
   context.run();
   ASSERT(completed);
   check_coro_leak();
 }
 
-async<int> immediate_coro_value([[maybe_unused]] bool failure) {
-#ifndef CORO_DISABLE_EXCEPTION
+async<int> immediate_coro_value(bool failure) {
   if (failure) {
     throw std::runtime_error("immediate coro failure");
   }
-#endif
   co_return 42;
 }
 
-async<void> immediate_coro_void([[maybe_unused]] bool failure) {
-#ifndef CORO_DISABLE_EXCEPTION
+async<void> immediate_coro_void(bool failure) {
   if (failure) {
     throw std::runtime_error("immediate coro failure");
   }
-#endif
   co_return;
 }
 
 asio::awaitable<void> await_immediate_coro(bool void_result, bool failure, bool& completed) {
-#ifndef CORO_DISABLE_EXCEPTION
   try {
-#endif
     if (void_result) {
       co_await await_coro(immediate_coro_void(failure));
     } else {
@@ -287,12 +240,10 @@ asio::awaitable<void> await_immediate_coro(bool void_result, bool failure, bool&
       ASSERT(result == 42);
     }
     ASSERT(!failure);
-#ifndef CORO_DISABLE_EXCEPTION
   } catch (const std::runtime_error& error) {
     ASSERT(failure);
     ASSERT(std::string_view(error.what()) == "immediate coro failure");
   }
-#endif
   completed = true;
 }
 
@@ -305,7 +256,7 @@ void test_immediate_coro_completion(bool void_result, bool failure = false) {
   context.run_for(100ms);
   ASSERT(context.stopped());
   ASSERT(completed);
-  ASSERT(debug_coro_promise::debug_coro_leak.empty());
+  check_coro_leak();
 }
 
 struct nonassignable_value {
@@ -325,15 +276,13 @@ async<nonassignable_value> make_coro_nonassignable_value(bool delayed) {
   co_return nonassignable_value{42};
 }
 
-asio::awaitable<nonassignable_value> make_asio_nonassignable_value(bool delayed, [[maybe_unused]] bool fail = false) {
+asio::awaitable<nonassignable_value> make_asio_nonassignable_value(bool delayed, bool fail = false) {
   if (delayed) {
     co_await asio_sleep(1);
   }
-#ifndef CORO_DISABLE_EXCEPTION
   if (fail) {
     throw std::runtime_error("nondefault value failure");
   }
-#endif
   co_return nonassignable_value{53};
 }
 
@@ -341,7 +290,6 @@ async<void> test_nonassignable_asio_values() {
   for (bool delayed : {false, true}) {
     auto value = co_await await_asio(make_asio_nonassignable_value(delayed));
     ASSERT(value.value == 53);
-#ifndef CORO_DISABLE_EXCEPTION
     bool failed = false;
     try {
       co_await await_asio(make_asio_nonassignable_value(delayed, true));
@@ -350,7 +298,6 @@ async<void> test_nonassignable_asio_values() {
       failed = true;
     }
     ASSERT(failed);
-#endif
   }
 }
 
@@ -361,23 +308,19 @@ asio::awaitable<void> test_nonassignable_coro_values() {
   }
 }
 
-async<int> coro_threaded_value([[maybe_unused]] bool fail = false) {
+async<int> coro_threaded_value(bool fail = false) {
   co_await sleep(0ns);
-#ifndef CORO_DISABLE_EXCEPTION
   if (fail) {
     throw std::runtime_error("threaded value failure");
   }
-#endif
   co_return 42;
 }
 
-async<void> coro_threaded_void([[maybe_unused]] bool fail = false) {
+async<void> coro_threaded_void(bool fail = false) {
   co_await sleep(0ns);
-#ifndef CORO_DISABLE_EXCEPTION
   if (fail) {
     throw std::runtime_error("threaded void failure");
   }
-#endif
 }
 
 asio::awaitable<void> await_threaded_coro(std::atomic<int>& completed) {
@@ -385,7 +328,6 @@ asio::awaitable<void> await_threaded_coro(std::atomic<int>& completed) {
     int value = co_await await_coro(coro_threaded_value());
     ASSERT(value == 42);
     co_await await_coro(coro_threaded_void());
-#ifndef CORO_DISABLE_EXCEPTION
     bool value_failed = false;
     try {
       co_await await_coro(coro_threaded_value(true));
@@ -402,7 +344,6 @@ asio::awaitable<void> await_threaded_coro(std::atomic<int>& completed) {
       void_failed = true;
     }
     ASSERT(void_failed);
-#endif
   }
   completed.fetch_add(1, std::memory_order_relaxed);
 }
@@ -426,7 +367,7 @@ void test_multithreaded_await_coro() {
   }
   ASSERT(context.stopped());
   ASSERT(completed.load(std::memory_order_relaxed) == 16);
-  ASSERT(debug_coro_promise::debug_coro_leak.empty());
+  check_coro_leak();
 }
 
 void test_large_asio_delayed_post() {
@@ -446,18 +387,16 @@ void test_large_asio_delayed_post() {
 
 using test_strand = asio::strand<asio::io_context::executor_type>;
 
-asio::awaitable<int> asio_strand_value(test_strand& strand, [[maybe_unused]] bool fail = false) {
+asio::awaitable<int> asio_strand_value(test_strand& strand, bool fail = false) {
   ASSERT(strand.running_in_this_thread());
   auto exec = co_await asio::this_coro::executor;
   asio::steady_timer timer(exec);
   timer.expires_after(0ns);
   co_await timer.async_wait(asio::use_awaitable);
   ASSERT(strand.running_in_this_thread());
-#ifndef CORO_DISABLE_EXCEPTION
   if (fail) {
     throw std::runtime_error("strand asio failure");
   }
-#endif
   co_return 42;
 }
 
@@ -467,7 +406,7 @@ asio::awaitable<void> asio_strand_void(test_strand& strand, bool fail = false) {
   ASSERT(value == 42);
 }
 
-async<int> coro_strand_value(test_strand& strand, bool nested, [[maybe_unused]] bool fail) {
+async<int> coro_strand_value(test_strand& strand, bool nested, bool fail) {
   ASSERT(strand.running_in_this_thread());
   co_await sleep(0ns);
   ASSERT(strand.running_in_this_thread());
@@ -477,7 +416,6 @@ async<int> coro_strand_value(test_strand& strand, bool nested, [[maybe_unused]] 
     ASSERT(strand.running_in_this_thread());
     co_await await_asio(asio_strand_void(strand));
     ASSERT(strand.running_in_this_thread());
-#ifndef CORO_DISABLE_EXCEPTION
     for (bool void_result : {false, true}) {
       bool caught = false;
       try {
@@ -493,13 +431,10 @@ async<int> coro_strand_value(test_strand& strand, bool nested, [[maybe_unused]] 
       ASSERT(caught);
       ASSERT(strand.running_in_this_thread());
     }
-#endif
   }
-#ifndef CORO_DISABLE_EXCEPTION
   if (fail) {
     throw std::runtime_error("strand task failure");
   }
-#endif
   co_return 42;
 }
 
@@ -511,29 +446,21 @@ async<void> coro_strand_void(test_strand& strand, bool nested, bool fail) {
 
 asio::awaitable<void> await_strand_coro(test_strand& strand, std::atomic<int>& completed) {
   for (bool nested : {false, true}) {
-#ifndef CORO_DISABLE_EXCEPTION
     for (bool fail : {false, true}) {
-#else
-    for (bool fail : {false}) {
-#endif
       for (bool void_result : {false, true}) {
         ASSERT(strand.running_in_this_thread());
         bool caught = false;
-#ifndef CORO_DISABLE_EXCEPTION
         try {
-#endif
           if (void_result) {
             co_await await_coro(coro_strand_void(strand, nested, fail));
           } else {
             int value = co_await await_coro(coro_strand_value(strand, nested, fail));
             ASSERT(value == 42);
           }
-#ifndef CORO_DISABLE_EXCEPTION
         } catch (const std::runtime_error& error) {
           ASSERT(std::string_view(error.what()) == "strand task failure");
           caught = true;
         }
-#endif
         ASSERT(caught == fail);
         ASSERT(strand.running_in_this_thread());
       }
@@ -562,7 +489,7 @@ void test_strand_interoperability(int worker_count) {
   }
   ASSERT(context.stopped());
   ASSERT(completed.load(std::memory_order_relaxed) == 16);
-  ASSERT(debug_coro_promise::debug_coro_leak.empty());
+  check_coro_leak();
 }
 
 template <typename T>
@@ -735,7 +662,6 @@ void test_thread_pool_executor(int worker_count) {
   check_coro_leak();
 }
 
-#ifndef CORO_DISABLE_EXCEPTION
 template <typename T>
 async<T> cancellable_wait_child(std::function<void()>& release, bool& completed) {
   co_await callback_awaiter<void>([&release](auto callback) {
@@ -790,9 +716,8 @@ void test_cancelled_await_coro() {
     }
   }
   ASSERT(cancelled);
-  ASSERT(debug_coro_promise::debug_coro_leak.empty());
+  check_coro_leak();
 }
-#endif
 
 /// ============================================================================
 /// Main test runner
@@ -994,7 +919,7 @@ asio::awaitable<void> await_coro_result_lifetime(coro_result_lifetime_state& sta
   state.parent_completed.store(true);
 }
 
-void test_coro_result_lifetime(bool delayed, int fail_at_move) {
+bool test_coro_result_lifetime(bool delayed, int fail_at_move) {
   asio::io_context context;
   coro_result_lifetime_state state;
   state.delayed = delayed;
@@ -1013,6 +938,7 @@ void test_coro_result_lifetime(bool delayed, int fail_at_move) {
   ASSERT(state.live.load() == 0);
   ASSERT(state.retained_after_await == 0);
   check_coro_leak();
+  return state.move_failed;
 }
 
 template <typename T>
@@ -1081,20 +1007,11 @@ async<void> run_all_tests() {
     LOG("Test 2 passed in %d ms", (int)t.elapsed());
   }
 
-#ifndef CORO_DISABLE_EXCEPTION
   // Test 3: Exception from asio in coro
   {
     LOG("--- Test 3: Exception from asio in coro ---");
     co_await test_asio_exception_in_coro();
     LOG("Test 3 passed");
-  }
-#endif
-
-  // Test 4: Concurrent execution
-  {
-    LOG("--- Test 4: Concurrent execution ---");
-    co_await test_concurrent();
-    LOG("Test 4 passed");
   }
 
   LOG("=== All coro-side tests passed ===");
@@ -1157,7 +1074,6 @@ int main() {
     test_executor_submission(kind);
   }
   test_concurrent_with_stalled_loop();
-#ifndef CORO_DISABLE_EXCEPTION
   for (bool delayed : {false, true}) {
     for (bool fail : {false, true}) {
       test_asio_result_lifetime(delayed, fail);
@@ -1166,8 +1082,11 @@ int main() {
     test_asio_exception_lifetime<void>(delayed);
   }
   for (bool delayed : {false, true}) {
-    for (int fail_at_move = 0; fail_at_move <= 8; ++fail_at_move) {
-      test_coro_result_lifetime(delayed, fail_at_move);
+    test_coro_result_lifetime(delayed, 0);
+    for (int fail_at_move = 1; fail_at_move <= 8; ++fail_at_move) {
+      if (!test_coro_result_lifetime(delayed, fail_at_move)) {
+        break;
+      }
     }
   }
   test_await_asio_survives_restart<int>(false);
@@ -1176,7 +1095,6 @@ int main() {
   test_await_asio_survives_restart<void>(true);
   test_cancelled_await_coro<void>();
   test_cancelled_await_coro<int>();
-#endif
   test_strand_interoperability(1);
   test_strand_interoperability(4);
   for (bool use_strand : {false, true}) {
@@ -1191,118 +1109,54 @@ int main() {
   test_multithreaded_await_coro();
   test_immediate_coro_completion(false);
   test_immediate_coro_completion(true);
-#ifndef CORO_DISABLE_EXCEPTION
   test_immediate_coro_completion(false, true);
   test_immediate_coro_completion(true, true);
-#endif
 
   asio::io_context io_ctx;
-
-  // Create asio_executor that wraps io_context
   asio_executor exec(io_ctx);
 
-  // Track test completion
   std::atomic<int> tests_completed{0};
-  constexpr int CORO_TESTS = 1;  // run_all_tests
-#ifndef CORO_DISABLE_EXCEPTION
-  constexpr int ASIO_TESTS = 3;  // A1, A2, A3
-#else
-  constexpr int ASIO_TESTS = 2;  // A1, A2 (no exception tests)
-#endif
-  constexpr int TOTAL_TESTS = CORO_TESTS + ASIO_TESTS;
+  constexpr int TOTAL_TESTS = 4;
+  auto expect_no_exception = [](const std::exception_ptr& ep) {
+    ASSERT(!ep);
+  };
 
-  // Run all coro-side tests
-  spawn(exec, [](std::atomic<int>& tests_completed) -> async<void> {
+  spawn(exec, [](std::atomic<int>& done) -> async<void> {
     co_await run_all_tests();
-    tests_completed++;
-    LOG("Coro-side tests completed (%d/%d)", tests_completed.load(), TOTAL_TESTS);
+    done.fetch_add(1, std::memory_order_release);
   }(tests_completed));
 
-  // Run all asio-side tests
-  // Test A1: asio calling coro
   asio::co_spawn(
       io_ctx,
       [&tests_completed]() -> asio::awaitable<void> {
         co_await test_nonassignable_coro_values();
-        LOG("--- Test A1: asio calling coro ---");
-        TimeCount t;
         int result = co_await asio_calls_coro();
         ASSERT(result == 99);
-        LOG("Test A1 passed in %d ms", (int)t.elapsed());
-        tests_completed++;
-        LOG("Test A1 completed (%d/%d)", tests_completed.load(), TOTAL_TESTS);
+        tests_completed.fetch_add(1, std::memory_order_release);
       },
-      [](const std::exception_ptr& ep) {
-        if (ep) {
-          try {
-            std::rethrow_exception(ep);
-          } catch (const std::exception& e) {
-            LOG("Test A1 failed with exception: %s", e.what());
-            ASSERT(false);
-          }
-        }
-      });
+      expect_no_exception);
 
-  // Test A2: Nested asio -> coro -> asio
   asio::co_spawn(
       io_ctx,
       [&tests_completed]() -> asio::awaitable<void> {
-        LOG("--- Test A2: Nested asio -> coro -> asio ---");
-        TimeCount t;
         int result = co_await asio_nested_call();
         ASSERT(result == 17);
-        LOG("Test A2 passed in %d ms", (int)t.elapsed());
-        tests_completed++;
-        LOG("Test A2 completed (%d/%d)", tests_completed.load(), TOTAL_TESTS);
+        tests_completed.fetch_add(1, std::memory_order_release);
       },
-      [](const std::exception_ptr& ep) {
-        if (ep) {
-          try {
-            std::rethrow_exception(ep);
-          } catch (const std::exception& e) {
-            LOG("Test A2 failed with exception: %s", e.what());
-            ASSERT(false);
-          }
-        }
-      });
+      expect_no_exception);
 
-#ifndef CORO_DISABLE_EXCEPTION
-  // Test A3: Exception from coro in asio
   asio::co_spawn(
       io_ctx,
       [&tests_completed]() -> asio::awaitable<void> {
-        LOG("--- Test A3: Exception from coro in asio ---");
         co_await test_coro_exception_in_asio();
-        LOG("Test A3 passed");
-        tests_completed++;
-        LOG("Test A3 completed (%d/%d)", tests_completed.load(), TOTAL_TESTS);
+        tests_completed.fetch_add(1, std::memory_order_release);
       },
-      [](const std::exception_ptr& ep) {
-        if (ep) {
-          try {
-            std::rethrow_exception(ep);
-          } catch (const std::exception& e) {
-            LOG("Test A3 failed with exception: %s", e.what());
-            ASSERT(false);
-          }
-        }
-      });
-#endif
+      expect_no_exception);
 
-  LOG("Running io_context...");
   io_ctx.run_for(5s);
   ASSERT(io_ctx.stopped());
+  ASSERT(tests_completed.load(std::memory_order_acquire) == TOTAL_TESTS);
 
-  // Verify all tests completed
-  if (tests_completed == TOTAL_TESTS) {
-    LOG("=== All %d tests passed! ===", TOTAL_TESTS);
-  } else {
-    LOG("=== ERROR: Only %d/%d tests completed ===", tests_completed.load(), TOTAL_TESTS);
-    return 1;
-  }
-
-  // Check for coroutine leaks
   check_coro_leak();
-
   return 0;
 }

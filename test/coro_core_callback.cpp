@@ -244,8 +244,7 @@ void test_large_sleep_duration_conversion() {
   recording_timer_executor exec;
   bool completed = false;
   spawn(exec, await_large_sleep_durations(exec, completed));
-  for (int turn = 0; turn < 32 && !completed; ++turn) {
-    exec.poll_one();
+  while (!completed && exec.poll_one() > 0) {
   }
   ASSERT(completed);
   check_coro_leak();

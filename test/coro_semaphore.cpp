@@ -1,14 +1,13 @@
 /// config debug
 #define CORO_DEBUG_PROMISE_LEAK
-#include <thread>
 #include <vector>
 
+#include "assert_def.h"
 #include "coro.hpp"
-#include "detail/assert_def.h"
-#include "detail/log.h"
-#include "detail/utils.hpp"
 #include "exception_mutex.hpp"
+#include "log.h"
 #include "registration_lifetime.hpp"
+#include "utils.hpp"
 
 using namespace coro;
 
@@ -55,237 +54,165 @@ async<void> semaphore_registration_lifetime(registration_lifetime_state& state) 
   state.completed = true;
 }
 
-// Test basic semaphore functionality
-async<void> semaphore_basic_test() {
-  LOG("=== Basic Semaphore Test ===");
-  counting_semaphore sem(3);
+template <typename SEM>
+async<void> semaphore_basic_and_try_acquire_test() {
+  LOG("=== Basic & Try Acquire Semaphore Test ===");
+  SEM sem(3);
 
   ASSERT(sem.available() == 3);
-
-  // Acquire without blocking
   co_await sem.acquire();
   ASSERT(sem.available() == 2);
-
   co_await sem.acquire(2);
   ASSERT(sem.available() == 0);
+  ASSERT(!sem.try_acquire());
 
-  // Release
   sem.release();
   ASSERT(sem.available() == 1);
+  ASSERT(sem.try_acquire());
+  ASSERT(sem.available() == 0);
 
-  sem.release(2);
+  sem.release(3);
   ASSERT(sem.available() == 3);
-
-  LOG("Basic test: OK");
-  co_return;
-}
-
-// Test try_acquire
-async<void> semaphore_try_acquire_test() {
-  LOG("=== Try Acquire Test ===");
-  counting_semaphore sem(2);
-
-  ASSERT(sem.try_acquire());
-  ASSERT(sem.available() == 1);
-
-  ASSERT(sem.try_acquire());
-  ASSERT(sem.available() == 0);
-
-  ASSERT(!sem.try_acquire());  // Should fail
-  ASSERT(sem.available() == 0);
-
-  sem.release();
-  ASSERT(sem.try_acquire());
-
-  LOG("Try acquire test: OK");
-  co_return;
-}
-
-// Test with multiple waiters
-async<void> semaphore_multiple_waiters_test() {
-  LOG("=== Multiple Waiters Test ===");
-  counting_semaphore sem(2);
-  wait_group wg;
-
-  auto worker = [&](int id) -> async<void> {
-    LOG("Worker %d waiting for permit", id);
-    co_await sem.acquire();
-    LOG("Worker %d acquired permit", id);
-    co_await sleep(10ms);
-    LOG("Worker %d releasing permit", id);
-    sem.release();
-    wg.done();
-    co_return;
-  };
-
-  // Spawn 5 workers competing for 2 permits
-  wg.add(5);
-  co_await spawn_local(worker(1));
-  co_await spawn_local(worker(2));
-  co_await spawn_local(worker(3));
-  co_await spawn_local(worker(4));
-  co_await spawn_local(worker(5));
-
-  co_await wg.wait();
-
-  LOG("Multiple waiters test: OK");
-  co_return;
+  LOG("Basic & try_acquire test: OK");
 }
 
 // Test FIFO behavior when the head waiter needs multiple permits
-async<void> semaphore_fifo_waiter_test() {
+template <typename SEM>
+void semaphore_fifo_waiter_test() {
   LOG("=== FIFO Waiter Test ===");
-  counting_semaphore sem(0, 2);
-  wait_group wg;
+  executor_poll exec;
+  SEM sem(0, 2);
   std::vector<int> order;
 
-  auto first = [&]() -> async<void> {
-    co_await sem.acquire(2);
-    order.push_back(1);
-    sem.release(2);
-    wg.done();
-    co_return;
+  auto first = [](SEM& s, std::vector<int>& out) -> async<void> {
+    co_await s.acquire(2);
+    out.push_back(1);
+    s.release(2);
+  };
+  auto second = [](SEM& s, std::vector<int>& out) -> async<void> {
+    co_await s.acquire();
+    out.push_back(2);
+    s.release();
   };
 
-  auto second = [&]() -> async<void> {
-    co_await sem.acquire();
-    order.push_back(2);
-    sem.release();
-    wg.done();
-    co_return;
-  };
+  spawn(exec, first(sem, order));
+  spawn(exec, second(sem, order));
+  while (exec.poll_one() > 0) {
+  }
+  ASSERT(order.empty());
 
-  wg.add(2);
-  co_await spawn_local(first());
-  co_await spawn_local(second());
-
-  co_await sleep(10ms);
+  // Releasing 1 permit must not let the second waiter bypass the head waiter requesting 2 permits.
   sem.release();
-  co_await sleep(10ms);
+  while (exec.poll_one() > 0) {
+  }
   ASSERT(order.empty());
   ASSERT(sem.available() == 1);
 
   sem.release();
-  co_await wg.wait();
-
+  while (exec.poll_one() > 0) {
+  }
   ASSERT(order.size() == 2);
   ASSERT(order[0] == 1);
   ASSERT(order[1] == 2);
   ASSERT(sem.available() == 2);
-
+  check_coro_leak();
   LOG("FIFO waiter test: OK");
-  co_return;
 }
 
-// Test binary semaphore
 async<void> binary_semaphore_test() {
   LOG("=== Binary Semaphore Test ===");
   binary_semaphore sem(1);
 
   ASSERT(sem.available() == 1);
-
   co_await sem.acquire();
   ASSERT(sem.available() == 0);
-
   ASSERT(!sem.try_acquire());
 
   sem.release();
   ASSERT(sem.available() == 1);
-
   LOG("Binary semaphore test: OK");
-  co_return;
 }
 
 async<void> semaphore_scheduled_waiter(counting_semaphore& sem, int& step) {
   co_await sem.acquire();
   ASSERT(step == 1);
   step = 2;
-  co_return;
 }
 
-async<void> semaphore_release_schedules_waiter_test() {
+void semaphore_release_schedules_waiter_test() {
   LOG("=== Release Schedules Waiter Test ===");
+  executor_poll exec;
   counting_semaphore sem(0);
   int step = 0;
 
-  co_await spawn_local(semaphore_scheduled_waiter(sem, step));
-  ASSERT(step == 0);
+  auto driver = [](counting_semaphore& s, int& st) -> async<void> {
+    co_await spawn_local(semaphore_scheduled_waiter(s, st));
+    ASSERT(st == 0);
+    s.release();
+    // Release must schedule the waiter on the executor rather than resuming inline.
+    ASSERT(st == 0);
+    st = 1;
+  }(sem, step);
 
-  auto* exec = co_await current_executor();
-  exec->post([] {
-    // Delay posted work long enough for the parent's timer to become ready too.
-    std::this_thread::sleep_for(20ms);
-  });
-  sem.release();
-  ASSERT(step == 0);
-
-  step = 1;
-  auto deadline = std::chrono::steady_clock::now() + 5s;
-  while (step != 2) {
-    ASSERT(std::chrono::steady_clock::now() < deadline);
-    co_await sleep(1ms);
+  spawn(exec, std::move(driver));
+  while (exec.poll_one() > 0) {
   }
-
+  ASSERT(step == 2);
+  check_coro_leak();
   LOG("Release schedules waiter test: OK");
-  co_return;
 }
 
-// Test resource pooling
+// Test multiple waiters & bounded resource pooling
+template <typename SEM>
 async<void> semaphore_resource_pool_test() {
   LOG("=== Resource Pool Test ===");
-  counting_semaphore sem(3);  // Pool of 3 resources
+  SEM sem(3);
   int max_concurrent = 0;
   int current_using = 0;
-  wait_group wg;
+  int completed = 0;
 
-  auto use_resource = [&](int id) -> async<void> {
-    co_await sem.acquire();
-    current_using++;
-    if (current_using > max_concurrent) {
-      max_concurrent = current_using;
+  auto use_resource = [](SEM& s, int& cur, int& max_cur, int& done) -> async<void> {
+    co_await s.acquire();
+    ++cur;
+    if (cur > max_cur) {
+      max_cur = cur;
     }
-    LOG("Resource user %d: using (concurrent=%d)", id, current_using);
-    co_await sleep(20ms);
-    current_using--;
-    sem.release();
-    LOG("Resource user %d: released", id);
-    wg.done();
-    co_return;
+    co_await sleep(0ms);
+    --cur;
+    s.release();
+    ++done;
   };
 
-  // Spawn 10 tasks
-  wg.add(10);
-  for (int i = 0; i < 10; i++) {
-    co_await spawn_local(use_resource(i));
+  std::vector<async<void>> tasks;
+  tasks.reserve(10);
+  for (int i = 0; i < 10; ++i) {
+    tasks.push_back(use_resource(sem, current_using, max_concurrent, completed));
   }
+  co_await when_all(std::move(tasks));
 
-  // Wait for all tasks to complete
-  co_await wg.wait();
-
-  // Max concurrent should not exceed semaphore limit
-  ASSERT(max_concurrent <= 3);
+  ASSERT(completed == 10);
+  ASSERT(current_using == 0);
+  ASSERT(max_concurrent == 3);
   ASSERT(sem.available() == 3);
-
   LOG("Resource pool test: OK (max_concurrent=%d)", max_concurrent);
-  co_return;
 }
 
 async<void> run_all_tests() {
-  co_await semaphore_basic_test();
-  co_await semaphore_try_acquire_test();
+  co_await semaphore_basic_and_try_acquire_test<counting_semaphore>();
+  co_await semaphore_basic_and_try_acquire_test<counting_semaphore_st>();
   co_await binary_semaphore_test();
-  co_await semaphore_release_schedules_waiter_test();
-  co_await semaphore_multiple_waiters_test();
-  co_await semaphore_fifo_waiter_test();
-  co_await semaphore_resource_pool_test();
+  co_await semaphore_resource_pool_test<counting_semaphore>();
+  co_await semaphore_resource_pool_test<counting_semaphore_st>();
 
   LOG("=== All Semaphore Tests Passed ===");
-  co_return;
 }
 
 int main() {
   test_semaphore_lock_failure();
   check_registration_lifetime(semaphore_registration_lifetime);
+  semaphore_fifo_waiter_test<counting_semaphore>();
+  semaphore_fifo_waiter_test<counting_semaphore_st>();
+  semaphore_release_schedules_waiter_test();
   LOG("Semaphore test init");
   executor_loop executor;
   run_all_tests().detach(executor, [&] {

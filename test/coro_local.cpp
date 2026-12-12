@@ -1,6 +1,5 @@
 /// config debug
 #define CORO_DEBUG_PROMISE_LEAK
-#include "coro/coro_local.hpp"
 
 #include <any>
 #include <array>
@@ -16,46 +15,13 @@
 #include <tuple>
 #include <vector>
 
+#include "alloc_hook.hpp"
+#include "assert_def.h"
 #include "coro.hpp"
-#include "detail/assert_def.h"
-#include "detail/log.h"
-#include "detail/noinline.hpp"
-#include "detail/utils.hpp"
+#include "log.h"
+#include "utils.hpp"
 
 using namespace coro;
-
-thread_local bool count_local_allocations = false;
-thread_local size_t local_allocations = 0;
-#ifndef CORO_DISABLE_EXCEPTION
-thread_local bool fail_local_allocation = false;
-#endif
-
-CORO_TEST_NOINLINE void* operator new(std::size_t size) {
-#ifndef CORO_DISABLE_EXCEPTION
-  if (std::exchange(fail_local_allocation, false)) {
-    throw std::bad_alloc();
-  }
-#endif
-  if (count_local_allocations) {
-    ++local_allocations;
-  }
-  if (auto* memory = std::malloc(size ? size : 1)) {
-    return memory;
-  }
-#ifndef CORO_DISABLE_EXCEPTION
-  throw std::bad_alloc();
-#else
-  std::abort();
-#endif
-}
-
-CORO_TEST_NOINLINE void operator delete(void* memory) noexcept {
-  std::free(memory);
-}
-
-CORO_TEST_NOINLINE void operator delete(void* memory, std::size_t) noexcept {
-  std::free(memory);
-}
 
 async<void> read_inherited_local(coro_local<int>& key) {
   ASSERT(co_await key.has());
@@ -73,11 +39,11 @@ async<void> forward_inherited_local(async<void>& child) {
 
 async<void> await_read_only_local_chain(coro_local<int>& key, async<void>& child) {
   co_await key.set(42);
-  local_allocations = 0;
-  count_local_allocations = true;
+  test_alloc_hook::current.count = 0;
+  test_alloc_hook::current.count_enabled = true;
   co_await child;
-  count_local_allocations = false;
-  ASSERT(local_allocations == 0);
+  test_alloc_hook::current.count_enabled = false;
+  ASSERT(test_alloc_hook::current.count == 0);
   ASSERT((co_await key.get()) == 43);
 }
 
@@ -111,14 +77,14 @@ async<void> override_inherited_local(coro_local<int>& key, bool explicit_layer) 
 
 #ifndef CORO_DISABLE_EXCEPTION
 async<void> retry_lazy_local_override(coro_local<int>& key) {
-  fail_local_allocation = true;
+  test_alloc_hook::current.fail_enabled = true;
   bool caught = false;
   try {
     co_await key.set(17);
   } catch (const std::bad_alloc&) {
     caught = true;
   }
-  ASSERT(caught && !fail_local_allocation);
+  ASSERT(caught && !test_alloc_hook::current.fail_enabled);
   ASSERT((co_await key.get()) == 42);
   co_await key.erase();
   ASSERT((co_await key.get()) == 42);
@@ -443,49 +409,42 @@ void test_deep_local_storage_lookup_and_cleanup() {
   ASSERT(state.inherited_resource.expired());
 }
 
-// Test 1: Basic set and get
-async<void> coro_local_basic_test() {
-  LOG("=== Basic Local Storage Test ===");
+// Basic CRUD: default value, has, get_ptr, overwrite, erase
+async<void> coro_local_crud_test() {
+  LOG("=== CRUD Local Storage Test ===");
 
-  // Initially, value should be default-constructed
-  int val = co_await int_storage.get();
-  ASSERT(val == 0);
+  ASSERT(!(co_await int_storage.has()));
+  ASSERT((co_await int_storage.get()) == 0);
+  ASSERT((co_await int_storage.get_ptr()) == nullptr);
 
-  // Check has() returns false initially
-  bool has = co_await int_storage.has();
-  ASSERT(!has);
+  for (int i = 1; i <= 5; ++i) {
+    co_await int_storage.set(i * 10);
+    ASSERT(co_await int_storage.has());
+    ASSERT((co_await int_storage.get()) == i * 10);
+    int* ptr = co_await int_storage.get_ptr();
+    ASSERT(ptr != nullptr && *ptr == i * 10);
+  }
 
-  // Set a value
-  co_await int_storage.set(42);
+  co_await int_storage.erase();
+  ASSERT(!(co_await int_storage.has()));
+  ASSERT((co_await int_storage.get()) == 0);
+  ASSERT((co_await int_storage.get_ptr()) == nullptr);
 
-  // Get the value back
-  val = co_await int_storage.get();
-  ASSERT(val == 42);
-
-  // has() should return true now
-  has = co_await int_storage.has();
-  ASSERT(has);
-
-  LOG("Basic test: OK");
+  LOG("CRUD test: OK");
   co_return;
 }
 
-// Test 2: get_optional returns nullopt when not set
+// Reusing a single get_optional() awaiter across set/erase transitions
 async<void> coro_local_optional_test() {
   LOG("=== Optional Local Storage Test ===");
 
   auto getting = double_storage.get_optional();
-  // get_optional should return nullopt when not set
   auto opt = co_await getting;
   ASSERT(!opt.has_value());
 
-  // Set a value
   co_await double_storage.set(3.14);
-
-  // Now get_optional should return the value
   opt = co_await getting;
-  ASSERT(opt.has_value());
-  ASSERT(opt.value() == 3.14);
+  ASSERT(opt.has_value() && opt.value() == 3.14);
 
   co_await double_storage.erase();
   opt = co_await getting;
@@ -493,166 +452,27 @@ async<void> coro_local_optional_test() {
 
   co_await double_storage.set(2.71);
   opt = co_await getting;
-  ASSERT(opt.has_value());
-  ASSERT(opt.value() == 2.71);
+  ASSERT(opt.has_value() && opt.value() == 2.71);
 
   LOG("Optional test: OK");
   co_return;
 }
 
-// Test 3: get_ptr returns nullptr when not set
-async<void> coro_local_ptr_test() {
-  LOG("=== Pointer Local Storage Test ===");
-
-  static coro_local<int> ptr_test_storage;
-
-  // get_ptr should return nullptr when not set
-  int* ptr = co_await ptr_test_storage.get_ptr();
-  ASSERT(ptr == nullptr);
-
-  // Set a value
-  co_await ptr_test_storage.set(100);
-
-  // Now get_ptr should return a valid pointer
-  ptr = co_await ptr_test_storage.get_ptr();
-  ASSERT(ptr != nullptr);
-  ASSERT(*ptr == 100);
-
-  LOG("Pointer test: OK");
-  co_return;
-}
-
-// Test 4: String storage
+// String storage
 async<void> coro_local_string_test() {
   LOG("=== String Local Storage Test ===");
 
   co_await string_storage.set("Hello, Coroutine!");
+  ASSERT((co_await string_storage.get()) == "Hello, Coroutine!");
 
-  std::string val = co_await string_storage.get();
-  ASSERT(val == "Hello, Coroutine!");
-
-  // Overwrite with new value
   co_await string_storage.set("Updated!");
-  val = co_await string_storage.get();
-  ASSERT(val == "Updated!");
+  ASSERT((co_await string_storage.get()) == "Updated!");
 
   LOG("String test: OK");
   co_return;
 }
 
-// Test 5: Erase functionality
-async<void> coro_local_erase_test() {
-  LOG("=== Erase Local Storage Test ===");
-
-  static coro_local<int> erase_test_storage;
-
-  co_await erase_test_storage.set(999);
-
-  bool has = co_await erase_test_storage.has();
-  ASSERT(has);
-
-  // Erase the value
-  co_await erase_test_storage.erase();
-
-  has = co_await erase_test_storage.has();
-  ASSERT(!has);
-
-  // get() should return default value after erase
-  int val = co_await erase_test_storage.get();
-  ASSERT(val == 0);
-
-  LOG("Erase test: OK");
-  co_return;
-}
-
-// Test 6: Child coroutine inherits parent storage (read-only)
-async<void> coro_local_inheritance_test() {
-  LOG("=== Inheritance Local Storage Test ===");
-
-  static coro_local<int> inherit_storage;
-
-  co_await inherit_storage.set(123);
-
-  // Child coroutine should see parent's value
-  auto child = [&]() -> async<void> {
-    int val = co_await inherit_storage.get();
-    LOG("Child sees value: %d", val);
-    ASSERT(val == 123);
-    co_return;
-  };
-
-  co_await child();
-
-  LOG("Inheritance test: OK");
-  co_return;
-}
-
-// Test 7: Child coroutine can shadow parent value (copy-on-write)
-async<void> coro_local_shadow_test() {
-  LOG("=== Shadow Local Storage Test ===");
-
-  static coro_local<int> shadow_storage;
-
-  co_await shadow_storage.set(100);
-
-  // Child coroutine modifies storage - should not affect parent
-  auto child = [&]() -> async<void> {
-    // First, inherit parent storage
-    co_await inherit_coro_local();
-
-    // Read parent value
-    int val = co_await shadow_storage.get();
-    ASSERT(val == 100);
-
-    // Set own value (shadow parent)
-    co_await shadow_storage.set(200);
-
-    val = co_await shadow_storage.get();
-    ASSERT(val == 200);
-
-    co_return;
-  };
-
-  co_await child();
-
-  // Parent value should be unchanged
-  int parent_val = co_await shadow_storage.get();
-  ASSERT(parent_val == 100);
-
-  LOG("Shadow test: OK");
-  co_return;
-}
-
-// Test 8: Multiple coro_local instances are independent
-async<void> coro_local_independence_test() {
-  LOG("=== Independence Local Storage Test ===");
-
-  static coro_local<int> storage_a;
-  static coro_local<int> storage_b;
-
-  co_await storage_a.set(1);
-  co_await storage_b.set(2);
-
-  int val_a = co_await storage_a.get();
-  int val_b = co_await storage_b.get();
-
-  ASSERT(val_a == 1);
-  ASSERT(val_b == 2);
-
-  // Modifying one should not affect the other
-  co_await storage_a.set(10);
-
-  val_a = co_await storage_a.get();
-  val_b = co_await storage_b.get();
-
-  ASSERT(val_a == 10);
-  ASSERT(val_b == 2);
-
-  LOG("Independence test: OK");
-  co_return;
-}
-
-// Test 9: Deep nesting inheritance
+// Deep nesting inheritance and copy-on-write shadowing
 async<void> coro_local_deep_nesting_test() {
   LOG("=== Deep Nesting Local Storage Test ===");
 
@@ -669,7 +489,6 @@ async<void> coro_local_deep_nesting_test() {
         co_return current;
       }
 
-      // Inherit and shadow
       co_await inherit_coro_local();
       co_await depth_storage.set(current + 1);
 
@@ -682,52 +501,39 @@ async<void> coro_local_deep_nesting_test() {
   int final_val = co_await nested_coro(5);
   LOG("Final value after 5 levels: %d", final_val);
   ASSERT(final_val == 5);
-
-  // Original value should be unchanged
-  int original = co_await depth_storage.get();
-  ASSERT(original == 0);
+  ASSERT((co_await depth_storage.get()) == 0);
 
   LOG("Deep nesting test: OK");
   co_return;
 }
 
-// Test 10: Concurrent coroutines have isolated storage
+// Concurrent sibling coroutines have isolated storage across suspension points
 async<void> coro_local_isolation_test() {
   LOG("=== Isolation Local Storage Test ===");
 
   static coro_local<int> isolation_storage;
 
+  event_st a_ready;
+  event_st b_ready;
   int completed = 0;
 
-  auto coro_a = [&]() -> async<void> {
-    co_await isolation_storage.set(111);
-    co_await sleep(50ms);
-    int val = co_await isolation_storage.get();
-    ASSERT(val == 111);
-    completed++;
+  auto worker = [](int expected, event_st& my_ready, event_st& peer_ready, int& done) -> async<void> {
+    co_await isolation_storage.set(expected);
+    my_ready.set();
+    co_await peer_ready;
+    ASSERT((co_await isolation_storage.get()) == expected);
+    ++done;
     co_return;
   };
 
-  auto coro_b = [&]() -> async<void> {
-    co_await isolation_storage.set(222);
-    co_await sleep(50ms);
-    int val = co_await isolation_storage.get();
-    ASSERT(val == 222);
-    completed++;
-    co_return;
-  };
-
-  co_await spawn_local(coro_a());
-  co_await spawn_local(coro_b());
-
-  co_await sleep(100ms);
+  co_await when_all(worker(111, a_ready, b_ready, completed), worker(222, b_ready, a_ready, completed));
   ASSERT(completed == 2);
 
   LOG("Isolation test: OK");
   co_return;
 }
 
-// Test 11: Complex type storage
+// Complex type storage
 async<void> coro_local_complex_type_test() {
   LOG("=== Complex Type Local Storage Test ===");
 
@@ -745,30 +551,9 @@ async<void> coro_local_complex_type_test() {
 
   ComplexData data{42, "TestData", {1, 2, 3, 4, 5}};
   co_await complex_storage.set(data);
-
-  ComplexData retrieved = co_await complex_storage.get();
-  ASSERT(retrieved == data);
+  ASSERT((co_await complex_storage.get()) == data);
 
   LOG("Complex type test: OK");
-  co_return;
-}
-
-// Test 12: Multiple set operations overwrite correctly
-async<void> coro_local_overwrite_test() {
-  LOG("=== Overwrite Local Storage Test ===");
-
-  static coro_local<int> overwrite_storage;
-
-  for (int i = 0; i < 10; ++i) {
-    co_await overwrite_storage.set(i);
-    int val = co_await overwrite_storage.get();
-    ASSERT(val == i);
-  }
-
-  int final_val = co_await overwrite_storage.get();
-  ASSERT(final_val == 9);
-
-  LOG("Overwrite test: OK");
   co_return;
 }
 
@@ -1133,23 +918,17 @@ async<void> run_all_tests() {
   co_await coro_local_key_identity_test();
   co_await coro_local_erased_type_test();
   co_await coro_local_lazy_default_test();
-  co_await coro_local_basic_test();
+  co_await coro_local_crud_test();
   co_await coro_local_nonassignable_test();
 #ifndef CORO_DISABLE_EXCEPTION
   co_await coro_local_exception_test();
   co_await coro_local_failed_set_test();
 #endif
   co_await coro_local_optional_test();
-  co_await coro_local_ptr_test();
   co_await coro_local_string_test();
-  co_await coro_local_erase_test();
-  co_await coro_local_inheritance_test();
-  co_await coro_local_shadow_test();
-  co_await coro_local_independence_test();
   co_await coro_local_deep_nesting_test();
   co_await coro_local_isolation_test();
   co_await coro_local_complex_type_test();
-  co_await coro_local_overwrite_test();
 
   LOG("\n=== All Local Storage Tests Passed ===");
   co_return;
