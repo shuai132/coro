@@ -21,7 +21,9 @@
 #include <vector>
 
 #include "TimeCount.hpp"
+#ifndef CORO_DISABLE_EXCEPTION
 #include "alloc_hook.hpp"
+#endif
 #include "assert_def.h"
 #include "coro/coro.hpp"
 #include "coro/executor_loop.hpp"
@@ -35,6 +37,21 @@ static_assert(!std::is_default_constructible_v<executor_base>);
 static_assert(std::is_base_of_v<executor_poll, executor_loop>);
 
 #ifndef CORO_DISABLE_EXCEPTION
+void test_alloc_hook_scope() {
+  using namespace test_alloc_hook;
+  scoped_guard outer;
+  current.count_enabled = true;
+  try {
+    scoped_guard inner;
+    ASSERT(!current.count_enabled);
+    current.fail_enabled = true;
+    throw std::bad_alloc();
+  } catch (const std::bad_alloc&) {
+    ASSERT(current.count_enabled);
+    ASSERT(!current.fail_enabled);
+  }
+}
+
 #ifdef CORO_ENABLE_FRAME_CACHE
 void test_frame_cache_bound_and_reuse() {
   std::thread worker([] {
@@ -52,40 +69,37 @@ void test_frame_cache_bound_and_reuse() {
     }
     promise::operator delete(overflow, size);
 
-    auto& fail_next = test_alloc_hook::current.fail_enabled;
-    fail_next = true;
+    auto take_cached_frame = [](std::size_t requested) {
+      test_alloc_hook::scoped_guard guard;
+      test_alloc_hook::current.fail_enabled = true;
+      auto* frame = promise::operator new(requested);
+      ASSERT(test_alloc_hook::current.fail_enabled);
+      return frame;
+    };
     for (auto* expected : frames) {
-      ASSERT(promise::operator new(size) == expected);
+      ASSERT(take_cached_frame(size) == expected);
     }
-    ASSERT(fail_next);
-    fail_next = false;
     promise::operator delete(large, size + 1);
     for (std::size_t requested : {size, size + 1}) {
       bool failed = false;
-      fail_next = true;
+      test_alloc_hook::scoped_guard guard;
+      test_alloc_hook::current.fail_enabled = true;
       try {
         auto* frame = promise::operator new(requested);
         promise::operator delete(frame, requested);
       } catch (const std::bad_alloc&) {
         failed = true;
       }
-      fail_next = false;
-      ASSERT(failed);
+      ASSERT(failed && !test_alloc_hook::current.fail_enabled);
     }
     for (auto* frame : frames) {
       promise::operator delete(frame, size);
     }
     if constexpr (size > 1) {
-      fail_next = true;
-      auto* different_size = promise::operator new(size - 1);
-      ASSERT(fail_next);
-      fail_next = false;
+      auto* different_size = take_cached_frame(size - 1);
       promise::operator delete(different_size, size - 1);
-      fail_next = true;
-      auto* reused = promise::operator new(size - 1);
+      auto* reused = take_cached_frame(size - 1);
       ASSERT(reused == different_size);
-      ASSERT(fail_next);
-      fail_next = false;
       promise::operator delete(reused, size - 1);
     }
   });
@@ -101,15 +115,14 @@ void test_frame_cache_prefers_exact_size() {
       auto* small_frame = promise::operator new(size - 1);
       promise::operator delete(large, size);
       promise::operator delete(small_frame, size - 1);
-      auto& fail_next = test_alloc_hook::current.fail_enabled;
-      fail_next = true;
+      test_alloc_hook::scoped_guard guard;
+      test_alloc_hook::current.fail_enabled = true;
       auto* matched_small = promise::operator new(size - 1);
       ASSERT(matched_small == small_frame);
       promise::operator delete(matched_small, size - 1);
       auto* matched_large = promise::operator new(size);
       ASSERT(matched_large == large);
-      ASSERT(fail_next);
-      fail_next = false;
+      ASSERT(test_alloc_hook::current.fail_enabled);
       promise::operator delete(matched_large, size);
     }};
     worker.join();
@@ -137,10 +150,10 @@ void test_repeated_post_reuses_callback_storage() {
     for (int i = 0; i < 8; ++i) {
       post_one();
     }
+    test_alloc_hook::scoped_guard guard;
     test_alloc_hook::current.fail_enabled = true;
     post_one();
     ASSERT(test_alloc_hook::current.fail_enabled && completed == 9);
-    test_alloc_hook::current.fail_enabled = false;
   });
   worker.join();
 }
@@ -171,6 +184,7 @@ void test_failed_timer_cleanup_reenters_executor(int allocations_before_failure 
   bool allocation_failed = false;
   std::atomic<bool> finished{false};
   std::thread worker([&] {
+    test_alloc_hook::scoped_guard guard;
     test_alloc_hook::current.skip_before_fail = allocations_before_failure;
     test_alloc_hook::current.fail_enabled = true;
     try {
@@ -178,8 +192,6 @@ void test_failed_timer_cleanup_reenters_executor(int allocations_before_failure 
     } catch (const std::bad_alloc&) {
       allocation_failed = true;
     }
-    test_alloc_hook::current.fail_enabled = false;
-    test_alloc_hook::current.skip_before_fail = 0;
     finished.store(true, std::memory_order_release);
   });
   auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -1366,6 +1378,7 @@ int main() {
     }
   }
 #ifndef CORO_DISABLE_EXCEPTION
+  test_alloc_hook_scope();
   test_repeated_post_reuses_callback_storage();
   test_failed_timer_cleanup_reenters_executor<executor_poll>();
   test_failed_timer_cleanup_reenters_executor<executor_poll>(1);

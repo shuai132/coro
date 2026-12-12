@@ -39,11 +39,12 @@ async<void> forward_inherited_local(async<void>& child) {
 
 async<void> await_read_only_local_chain(coro_local<int>& key, async<void>& child) {
   co_await key.set(42);
-  test_alloc_hook::current.count = 0;
-  test_alloc_hook::current.count_enabled = true;
-  co_await child;
-  test_alloc_hook::current.count_enabled = false;
-  ASSERT(test_alloc_hook::current.count == 0);
+  {
+    test_alloc_hook::scoped_guard guard;
+    test_alloc_hook::current.count_enabled = true;
+    co_await child;
+    ASSERT(test_alloc_hook::current.count == 0);
+  }
   ASSERT((co_await key.get()) == 43);
 }
 
@@ -77,14 +78,17 @@ async<void> override_inherited_local(coro_local<int>& key, bool explicit_layer) 
 
 #ifndef CORO_DISABLE_EXCEPTION
 async<void> retry_lazy_local_override(coro_local<int>& key) {
-  test_alloc_hook::current.fail_enabled = true;
-  bool caught = false;
-  try {
-    co_await key.set(17);
-  } catch (const std::bad_alloc&) {
-    caught = true;
+  {
+    test_alloc_hook::scoped_guard guard;
+    test_alloc_hook::current.fail_enabled = true;
+    bool caught = false;
+    try {
+      co_await key.set(17);
+    } catch (const std::bad_alloc&) {
+      caught = true;
+    }
+    ASSERT(caught && !test_alloc_hook::current.fail_enabled);
   }
-  ASSERT(caught && !test_alloc_hook::current.fail_enabled);
   ASSERT((co_await key.get()) == 42);
   co_await key.erase();
   ASSERT((co_await key.get()) == 42);

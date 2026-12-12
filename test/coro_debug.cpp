@@ -12,7 +12,9 @@
 #include <utility>
 #include <vector>
 
+#ifndef CORO_DISABLE_EXCEPTION
 #include "alloc_hook.hpp"
+#endif
 #include "assert_def.h"
 #include "coro/coro.hpp"
 #include "coro/executor_loop.hpp"
@@ -119,17 +121,19 @@ template <typename T>
 void test_debug_registration_failure() {
   for (int i = 0; i < 2; ++i) {
     int live = 0;
-    test_alloc_hook::current.fail_match_size = sizeof(std::mutex);
-    test_alloc_hook::current.fail_enabled = true;
-    bool caught = false;
-    try {
-      auto task = debug_creation_failure<T>(debug_creation_parameter{live});
-    } catch (const std::bad_alloc&) {
-      caught = true;
+    {
+      test_alloc_hook::scoped_guard guard;
+      test_alloc_hook::current.fail_match_size = sizeof(std::mutex);
+      test_alloc_hook::current.fail_enabled = true;
+      bool caught = false;
+      try {
+        auto task = debug_creation_failure<T>(debug_creation_parameter{live});
+      } catch (const std::bad_alloc&) {
+        caught = true;
+      }
+      ASSERT(caught);
+      ASSERT(!test_alloc_hook::current.fail_enabled);
     }
-    ASSERT(caught);
-    ASSERT(!test_alloc_hook::current.fail_enabled);
-    test_alloc_hook::current.fail_match_size = 0;
     ASSERT(live == 0);
     ASSERT(detail::async_debug_registry::head_ == nullptr);
     check_coro_leak();

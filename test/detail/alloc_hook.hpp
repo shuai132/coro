@@ -1,5 +1,8 @@
 #pragma once
 
+// This header defines non-inline global operator new/delete replacements.
+// Include it in only one translation unit per test executable.
+
 #include <cstddef>
 #include <cstdlib>
 #include <new>
@@ -20,6 +23,21 @@ struct state {
 };
 
 inline thread_local state current{};
+
+// Keep each scope on one thread, including across any coroutine suspension.
+struct scoped_guard {
+  state previous_ = current;
+
+  scoped_guard() noexcept {
+    current = {};
+  }
+  scoped_guard(const scoped_guard&) = delete;
+  scoped_guard& operator=(const scoped_guard&) = delete;
+
+  ~scoped_guard() noexcept {
+    current = previous_;
+  }
+};
 
 }  // namespace test_alloc_hook
 

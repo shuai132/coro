@@ -473,12 +473,8 @@ CORO_TEST_NOINLINE void construct_channel_allocation_probe(std::optional<CHANNEL
 template <typename CHANNEL>
 size_t empty_channel_allocation_bytes() {
   size_t bytes = 0;
+  test_alloc_hook::scoped_guard guard;
   test_alloc_hook::current.bytes = &bytes;
-  struct allocation_watch_cleanup {
-    ~allocation_watch_cleanup() {
-      test_alloc_hook::current.bytes = nullptr;
-    }
-  } cleanup;
   {
     std::optional<CHANNEL> ch;
     construct_channel_allocation_probe(ch);
