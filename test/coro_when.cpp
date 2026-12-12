@@ -12,11 +12,11 @@
 #include <tuple>
 #include <type_traits>
 
-#include "TimeCount.hpp"
 #include "assert_def.h"
 #include "atomic_state.hpp"
 #include "coro.hpp"
 #include "log.h"
+#include "test_helpers.hpp"
 #include "utils.hpp"
 
 using namespace coro;
@@ -188,19 +188,7 @@ static_assert(
 static_assert(!noexcept(
     std::declval<detail::when_any_awaiter<any_void_lock_state, detail::when_any_result<void>, void>&>().await_suspend(std::noop_coroutine())));
 
-struct nested_when_executor : executor_poll {
-  int dispatch_depth = 0;
-  int max_dispatch_depth = 0;
-
-  void dispatch(std::function<void()> task) override {
-    ++dispatch_depth;
-    if (dispatch_depth > max_dispatch_depth) {
-      max_dispatch_depth = dispatch_depth;
-    }
-    executor_poll::dispatch(std::move(task));
-    --dispatch_depth;
-  }
-};
+using nested_when_executor = test_helpers::depth_tracking_executor;
 
 template <bool ANY, typename T>
 async<T> nested_when_task(int depth, bool delayed, bool fail, std::shared_ptr<int> frame_token) {
@@ -273,7 +261,7 @@ void test_nested_when() {
         executor.poll_one();
       }
       ASSERT(completed);
-      ASSERT(executor.max_dispatch_depth <= 8);
+      ASSERT(executor.max_depth <= 8);
       ASSERT(frame_token.use_count() == 1);
       check_coro_leak();
     }
@@ -370,8 +358,7 @@ void test_when_any_partial_launch_failure() {
     partial_reject_when_executor executor;
     bool completed = false;
     spawn(executor, await_when_any_partial_launch_failure(executor, first_completes_sync, completed));
-    for (int attempt = 0; attempt < 100 && (!completed || executor.poll_one() > 0); ++attempt) {
-      executor.poll_one();
+    while (executor.poll_one() > 0) {
     }
     ASSERT(completed);
     check_coro_leak();
@@ -475,11 +462,9 @@ void run_reentrant_test(async<void> task) {
   std::thread worker([&executor] {
     executor.run_loop();
   });
-  auto deadline = std::chrono::steady_clock::now() + 5s;
-  while (!completed.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(1ms);
-  }
-  ASSERT(completed.load(std::memory_order_acquire));
+  ASSERT(test_helpers::wait_until_sync([&] {
+    return completed.load(std::memory_order_acquire);
+  }));
   worker.join();
   check_coro_leak();
 }
@@ -608,212 +593,153 @@ void test_when_any_result_publication() {
 }
 #endif
 
-// Optional counters track completion on the single test executor. Shared ownership keeps them
-// alive for when_any branches that outlive their caller.
-// Test task that returns a value after a delay
-async<int> delayed_value_task(int value, int delay_ms, std::shared_ptr<int> completed = {}) {
-  LOG("Task %d: starting, will complete after %d ms", value, delay_ms);
-  co_await sleep(std::chrono::milliseconds(delay_ms));
-  if (completed) {
-    ++*completed;
-  }
-  LOG("Task %d: completed", value);
+async<int> gated_value_task(int value, event_st& gate, wait_group_st& done, int& completed) {
+  co_await gate;
+  ++completed;
+  done.done();
   co_return value;
 }
 
-// Test task that returns void
-async<void> delayed_void_task(const char* name, int delay_ms, std::shared_ptr<int> completed = {}) {
-  LOG("Task %s: starting, will complete after %d ms", name, delay_ms);
-  co_await sleep(std::chrono::milliseconds(delay_ms));
-  if (completed) {
-    ++*completed;
+async<void> gated_void_task(event_st& gate, wait_group_st& done, int& completed) {
+  co_await gate;
+  ++completed;
+  done.done();
+}
+
+async<int> yield_value_task(int value, int yields = 1) {
+  for (int i = 0; i < yields; ++i) {
+    co_await sleep(0ms);
   }
-  LOG("Task %s: completed", name);
+  co_return value;
+}
+
+async<void> yield_void_task(int yields, int& completed) {
+  for (int i = 0; i < yields; ++i) {
+    co_await sleep(0ms);
+  }
+  ++completed;
 }
 
 async<int> immediate_value_task(int value) {
-  LOG("Immediate task %d: completed", value);
   co_return value;
 }
 
 async<void> immediate_void_task(int& marker, int bit) {
   marker |= bit;
-  LOG("Immediate void task: marker=%d", marker);
   co_return;
-}
-
-async<int> delayed_counter_task(std::atomic<int>& counter, int value, int delay_ms) {
-  co_await sleep(std::chrono::milliseconds(delay_ms));
-  counter.fetch_add(value, std::memory_order_relaxed);
-  LOG("Counter task %d: completed", value);
-  co_return value;
 }
 
 // Test when_all with multiple tasks returning values
 async<void> test_when_all_values() {
   LOG("=== Testing when_all with value-returning tasks ===");
-  TimeCount t;
-
-  // Launch 3 tasks with different delays
-  auto results = co_await when_all(delayed_value_task(1, 50), delayed_value_task(2, 30), delayed_value_task(3, 40));
-
-  auto elapsed = t.elapsed();
-  LOG("All tasks completed after %d ms", (int)elapsed);
-
-  // Extract results from tuple
-  auto [r1, r2, r3] = results;
-  LOG("Results: %d, %d, %d", r1, r2, r3);
-
-  ASSERT(r1 == 1);
-  ASSERT(r2 == 2);
-  ASSERT(r3 == 3);
-  ASSERT(elapsed >= 50);  // Should wait for the longest task (50ms)
-
+  auto [r1, r2, r3] = co_await when_all(yield_value_task(1, 3), yield_value_task(2, 1), yield_value_task(3, 2));
+  ASSERT(r1 == 1 && r2 == 2 && r3 == 3);
   LOG("when_all values test: PASSED");
 }
 
 // Test when_all with void tasks
 async<void> test_when_all_void() {
   LOG("=== Testing when_all with void tasks ===");
-  TimeCount t;
-
-  // Launch 3 void tasks with different delays
-  co_await when_all(delayed_void_task("A", 30), delayed_void_task("B", 20), delayed_void_task("C", 40));
-
-  auto elapsed = t.elapsed();
-  LOG("All void tasks completed after %d ms", (int)elapsed);
-  ASSERT(elapsed >= 40);  // Should wait for the longest task (40ms)
-
+  int completed = 0;
+  co_await when_all(yield_void_task(2, completed), yield_void_task(1, completed), yield_void_task(3, completed));
+  ASSERT(completed == 3);
   LOG("when_all void test: PASSED");
 }
 
-// Test when_any with multiple tasks
+// Test when_any with multiple tasks (deterministic gate, no timing races)
 async<void> test_when_any_values() {
   LOG("=== Testing when_any with value-returning tasks ===");
-  TimeCount t;
-  auto completed = std::make_shared<int>(0);
-  // Queue the stall from a child so the combiner launches all timers before the loop blocks.
-  auto busy_task = [](std::shared_ptr<int> completed) -> async<int> {
-    (co_await current_executor())->post([] {
-      std::this_thread::sleep_for(100ms);
-    });
-    co_return co_await delayed_value_task(1, 100, completed);
+  event_st losers_gate;
+  wait_group_st losers_done;
+  losers_done.add(2);
+  int completed = 0;
+
+  auto winner = [](int& cnt) -> async<int> {
+    co_await sleep(0ms);
+    ++cnt;
+    co_return 2;
   };
 
-  // Launch 3 tasks with different delays
-  auto result = co_await when_any(busy_task(completed), delayed_value_task(2, 30, completed), delayed_value_task(3, 80, completed));
+  auto result = co_await when_any(gated_value_task(1, losers_gate, losers_done, completed), winner(completed),
+                                  gated_value_task(3, losers_gate, losers_done, completed));
 
-  auto elapsed = t.elapsed();
-  LOG("First task completed after %d ms", (int)elapsed);
-  LOG("Completed task index: %zu", result.index);
+  ASSERT(result.index == 1);
+  ASSERT(result.template get<1>() == 2);
+  ASSERT(completed == 1);
 
-  // Task 2 should complete first (30ms delay)
-  ASSERT(result.index == 1);  // Index 1 corresponds to the second task
-  ASSERT(elapsed >= 30);
-  ASSERT(*completed == 1);  // Returning must not wait for the slower branches.
-  // Finish every branch before this test can stop its executor.
-  while (*completed < 3) {
-    co_await sleep(1ms);
-  }
-  // Get the value from the result
-  auto value = result.template get<1>();
-  LOG("Completed task value: %d", value);
-  ASSERT(value == 2);
-
+  losers_gate.set();
+  co_await losers_done;
+  ASSERT(completed == 3);
   LOG("when_any values test: PASSED");
 }
 
 // Test when_any with void tasks
 async<void> test_when_any_void() {
   LOG("=== Testing when_any with void tasks ===");
-  TimeCount t;
-  auto completed = std::make_shared<int>(0);
+  event_st losers_gate;
+  wait_group_st losers_done;
+  losers_done.add(2);
+  int completed = 0;
 
-  // Launch 3 void tasks with different delays
-  auto result =
-      co_await when_any(delayed_void_task("A", 60, completed), delayed_void_task("B", 20, completed), delayed_void_task("C", 50, completed));
+  auto winner = [](int& cnt) -> async<void> {
+    co_await sleep(0ms);
+    ++cnt;
+  };
 
-  auto elapsed = t.elapsed();
-  LOG("First void task completed after %d ms", (int)elapsed);
-  LOG("Completed task index: %zu", result.index);
+  auto result = co_await when_any(gated_void_task(losers_gate, losers_done, completed), winner(completed),
+                                  gated_void_task(losers_gate, losers_done, completed));
 
-  // Task B should complete first (20ms delay)
-  ASSERT(result.index == 1);  // Index 1 corresponds to task B
-  ASSERT(elapsed >= 20);
-  ASSERT(*completed == 1);  // Returning must not wait for the slower branches.
-  // Finish every branch before this test can stop its executor.
-  while (*completed < 3) {
-    co_await sleep(1ms);
-  }
+  ASSERT(result.index == 1);
+  ASSERT(completed == 1);
 
+  losers_gate.set();
+  co_await losers_done;
+  ASSERT(completed == 3);
   LOG("when_any void test: PASSED");
 }
 
 // Test when_all with mixed types (int, void, int)
 async<void> test_when_all_mixed_types() {
   LOG("=== Testing when_all with mixed types (int, void, int) ===");
-  TimeCount t;
-
-  // Launch tasks with different return types: int, void, int
-  auto results = co_await when_all(delayed_value_task(42, 30), delayed_void_task("MixedVoid", 20), delayed_value_task(99, 25));
-
-  auto elapsed = t.elapsed();
-  LOG("All mixed tasks completed after %d ms", (int)elapsed);
-
-  // Results should only contain non-void values: (42, 99)
-  auto [r1, r2] = results;
-  LOG("Non-void results: %d, %d", r1, r2);
-
-  ASSERT(r1 == 42);
-  ASSERT(r2 == 99);
-  ASSERT(elapsed >= 30);  // Should wait for the longest task
-
+  int completed = 0;
+  auto [r1, r2] = co_await when_all(yield_value_task(42, 2), yield_void_task(1, completed), yield_value_task(99, 3));
+  ASSERT(completed == 1);
+  ASSERT(r1 == 42 && r2 == 99);
   LOG("when_all mixed types test: PASSED");
 }
 
 // Test when_all with mixed types (void, int, void)
 async<void> test_when_all_mixed_types2() {
   LOG("=== Testing when_all with mixed types (void, int, void) ===");
-  TimeCount t;
-
-  // Launch tasks: void, int, void
-  auto result = co_await when_all(delayed_void_task("VoidA", 15), delayed_value_task(123, 20), delayed_void_task("VoidB", 10));
-
-  auto elapsed = t.elapsed();
-  LOG("All mixed tasks completed after %d ms", (int)elapsed);
-
-  // Result should be a single int (not wrapped in tuple for single non-void)
-  LOG("Non-void result: %d", result);
-
+  int completed = 0;
+  auto result = co_await when_all(yield_void_task(2, completed), yield_value_task(123, 3), yield_void_task(1, completed));
+  ASSERT(completed == 2);
   ASSERT(result == 123);
-  ASSERT(elapsed >= 20);
-
   LOG("when_all mixed types test 2: PASSED");
 }
 
 // Test when_any with mixed types
 async<void> test_when_any_mixed_types() {
   LOG("=== Testing when_any with mixed types (int, void, int) ===");
-  TimeCount t;
-  auto completed = std::make_shared<int>(0);
+  event_st losers_gate;
+  wait_group_st losers_done;
+  losers_done.add(2);
+  int completed = 0;
 
-  // Launch tasks with different return types
-  auto result =
-      co_await when_any(delayed_value_task(100, 50, completed), delayed_void_task("FastVoid", 15, completed), delayed_value_task(200, 60, completed));
+  auto winner = [](int& cnt) -> async<void> {
+    co_await sleep(0ms);
+    ++cnt;
+  };
 
-  auto elapsed = t.elapsed();
-  LOG("First task completed after %d ms", (int)elapsed);
-  LOG("Completed task index: %zu", result.index);
+  auto result = co_await when_any(gated_value_task(100, losers_gate, losers_done, completed), winner(completed),
+                                  gated_value_task(200, losers_gate, losers_done, completed));
 
-  // The void task (index 1) should complete first
   ASSERT(result.index == 1);
-  ASSERT(elapsed >= 15);
-  ASSERT(*completed == 1);  // Returning must not wait for the slower branches.
-  // Finish every branch before this test can stop its executor.
-  while (*completed < 3) {
-    co_await sleep(1ms);
-  }
+  ASSERT(completed == 1);
 
+  losers_gate.set();
+  co_await losers_done;
+  ASSERT(completed == 3);
   LOG("when_any mixed types test: PASSED");
 }
 
@@ -821,306 +747,317 @@ async<void> test_when_all_immediate_completion() {
   LOG("=== Testing when_all with immediately-completed tasks ===");
 
   int marker = 0;
-  auto results = co_await when_all(immediate_value_task(10), immediate_void_task(marker, 1), immediate_value_task(20));
-  auto [r1, r2] = results;
-
-  ASSERT(r1 == 10);
-  ASSERT(r2 == 20);
-  ASSERT(marker == 1);
-
+  auto [r1, r2] = co_await when_all(immediate_value_task(10), immediate_void_task(marker, 1), immediate_value_task(20));
+  ASSERT(r1 == 10 && r2 == 20 && marker == 1);
   LOG("when_all immediate completion test: PASSED");
 }
 
 async<void> test_when_all_empty_completion() {
   LOG("=== Testing when_all with no tasks ===");
-
   auto results = co_await when_all();
   static_assert(std::is_same_v<decltype(results), std::tuple<>>);
-  ASSERT(std::tuple_size_v<decltype(results)> == 0);
-
+  (void)results;
   LOG("when_all empty completion test: PASSED");
 }
 
 async<void> test_when_any_immediate_completion() {
   LOG("=== Testing when_any with immediately-completed first task ===");
+  event_st loser_gate;
+  wait_group_st loser_done;
+  loser_done.add(1);
+  int completed = 0;
 
-  auto result = co_await when_any(immediate_value_task(7), delayed_value_task(8, 30));
+  auto result = co_await when_any(immediate_value_task(7), gated_value_task(8, loser_gate, loser_done, completed));
 
   ASSERT(result.index == 0);
   ASSERT(result.template get<0>() == 7);
+  ASSERT(completed == 0);
 
-  // when_any does not cancel slower tasks; let the delayed task finish before leak checks.
-  co_await sleep(40ms);
-
+  loser_gate.set();
+  co_await loser_done;
+  ASSERT(completed == 1);
   LOG("when_any immediate completion test: PASSED");
 }
 
 async<void> test_when_any_keeps_losers_running() {
   LOG("=== Testing when_any leaves slower tasks running ===");
+  event_st losers_gate;
+  wait_group_st losers_done;
+  losers_done.add(2);
+  int completed_sum = 0;
 
-  std::atomic<int> completed_sum{0};
-  auto result = co_await when_any(delayed_counter_task(completed_sum, 1, 10), delayed_counter_task(completed_sum, 2, 35),
-                                  delayed_counter_task(completed_sum, 4, 55));
+  auto winner = [](int& sum) -> async<int> {
+    co_await sleep(0ms);
+    sum += 1;
+    co_return 1;
+  };
+  auto loser = [](int bit, event_st& gate, wait_group_st& done, int& sum) -> async<int> {
+    co_await gate;
+    sum += bit;
+    done.done();
+    co_return bit;
+  };
+
+  auto result =
+      co_await when_any(winner(completed_sum), loser(2, losers_gate, losers_done, completed_sum), loser(4, losers_gate, losers_done, completed_sum));
 
   ASSERT(result.index == 0);
   ASSERT(result.template get<0>() == 1);
-  ASSERT(completed_sum.load(std::memory_order_relaxed) == 1);
+  ASSERT(completed_sum == 1);
 
-  co_await sleep(70ms);
-  ASSERT(completed_sum.load(std::memory_order_relaxed) == 7);
-
+  losers_gate.set();
+  co_await losers_done;
+  ASSERT(completed_sum == 7);
   LOG("when_any slower tasks running test: PASSED");
 }
 
 #ifndef CORO_DISABLE_EXCEPTION
 
-// Exception test tasks
-async<int> delayed_value_task_with_exception(int value, int delay_ms, bool should_throw, std::shared_ptr<int> completed = {}) {
-  LOG("Task %d: starting, will complete after %d ms, throw=%d", value, delay_ms, should_throw);
-  co_await sleep(std::chrono::milliseconds(delay_ms));
-  if (completed) {
-    ++*completed;
-  }
-  if (should_throw) {
-    LOG("Task %d: throwing exception", value);
-    throw std::runtime_error("Task " + std::to_string(value) + " failed");
-  }
-  LOG("Task %d: completed", value);
-  co_return value;
-}
-
-async<void> delayed_void_task_with_exception(const char* name, int delay_ms, bool should_throw, std::shared_ptr<int> completed = {}) {
-  LOG("Task %s: starting, will complete after %d ms, throw=%d", name, delay_ms, should_throw);
-  co_await sleep(std::chrono::milliseconds(delay_ms));
-  if (completed) {
-    ++*completed;
-  }
-  if (should_throw) {
-    LOG("Task %s: throwing exception", name);
-    throw std::runtime_error(std::string("Task ") + name + " failed");
-  }
-  LOG("Task %s: completed", name);
-}
-
-// Test when_all with exception (one task throws)
+// Test when_all with exception (one task throws; when_all must still await slower siblings)
 async<void> test_when_all_exception() {
   LOG("=== Testing when_all with exception ===");
-  TimeCount t;
+  event_st threw;
+  int completed = 0;
+
+  auto slow_ok = [](int value, event_st& signal, int& cnt) -> async<int> {
+    co_await signal;
+    co_await sleep(0ms);
+    ++cnt;
+    co_return value;
+  };
+  auto thrower = [](event_st& signal, int& cnt) -> async<int> {
+    co_await sleep(0ms);
+    ++cnt;
+    signal.set();
+    throw std::runtime_error("Task 2 failed");
+    co_return 2;
+  };
 
   bool exception_caught = false;
   std::string exception_msg;
   try {
-    // Task 2 will throw after 30ms, but when_all waits for all tasks (50ms total)
-    co_await when_all(delayed_value_task_with_exception(1, 50, false), delayed_value_task_with_exception(2, 30, true),
-                      delayed_value_task_with_exception(3, 40, false));
-    // Should never reach here
-    LOG("ERROR: Should have thrown exception");
+    co_await when_all(slow_ok(1, threw, completed), thrower(threw, completed), slow_ok(3, threw, completed));
     ASSERT(false && "when_all should have thrown exception");
   } catch (const std::runtime_error& e) {
     exception_msg = e.what();
-    LOG("Caught expected exception: %s", exception_msg.c_str());
     exception_caught = true;
   }
 
-  auto elapsed = t.elapsed();
-  LOG("Exception thrown after %d ms", (int)elapsed);
-
   ASSERT(exception_caught);
-  ASSERT(exception_msg.find("Task 2") != std::string::npos);  // Verify it's from task 2
-  ASSERT(elapsed >= 50);                                      // when_all waits for all tasks to complete
+  ASSERT(exception_msg.find("Task 2") != std::string::npos);
+  ASSERT(completed == 3);
   LOG("when_all exception test: PASSED");
 }
 
 // Test when_all with void tasks and exception
 async<void> test_when_all_void_exception() {
   LOG("=== Testing when_all with void tasks and exception ===");
-  TimeCount t;
+  event_st threw;
+  int completed = 0;
+
+  auto slow_ok = [](event_st& signal, int& cnt) -> async<void> {
+    co_await signal;
+    co_await sleep(0ms);
+    ++cnt;
+  };
+  auto thrower = [](event_st& signal, int& cnt) -> async<void> {
+    co_await sleep(0ms);
+    ++cnt;
+    signal.set();
+    throw std::runtime_error("Task B failed");
+  };
 
   bool exception_caught = false;
   std::string exception_msg;
   try {
-    // Task B will throw after 20ms, but when_all waits for all tasks (40ms total)
-    co_await when_all(delayed_void_task_with_exception("A", 30, false), delayed_void_task_with_exception("B", 20, true),
-                      delayed_void_task_with_exception("C", 40, false));
-    // Should never reach here
-    LOG("ERROR: Should have thrown exception");
+    co_await when_all(slow_ok(threw, completed), thrower(threw, completed), slow_ok(threw, completed));
     ASSERT(false && "when_all should have thrown exception");
   } catch (const std::runtime_error& e) {
     exception_msg = e.what();
-    LOG("Caught expected exception: %s", exception_msg.c_str());
     exception_caught = true;
   }
 
-  auto elapsed = t.elapsed();
-  LOG("Exception thrown after %d ms", (int)elapsed);
-
   ASSERT(exception_caught);
-  ASSERT(exception_msg.find("Task B") != std::string::npos);  // Verify it's from task B
-  ASSERT(elapsed >= 40);                                      // when_all waits for all tasks to complete
+  ASSERT(exception_msg.find("Task B") != std::string::npos);
+  ASSERT(completed == 3);
   LOG("when_all void exception test: PASSED");
 }
 
 // Test when_all with mixed types and exception
 async<void> test_when_all_mixed_exception() {
   LOG("=== Testing when_all with mixed types and exception ===");
-  TimeCount t;
+  event_st threw;
+  int completed = 0;
+
+  auto slow_void = [](event_st& signal, int& cnt) -> async<void> {
+    co_await signal;
+    co_await sleep(0ms);
+    ++cnt;
+  };
+  auto thrower = [](event_st& signal, int& cnt) -> async<int> {
+    co_await sleep(0ms);
+    ++cnt;
+    signal.set();
+    throw std::runtime_error("Task 123 failed");
+    co_return 123;
+  };
 
   bool exception_caught = false;
   std::string exception_msg;
   try {
-    // Value task will throw after 20ms, but when_all waits for all (20ms total)
-    [[maybe_unused]] auto result =
-        co_await when_all(delayed_void_task_with_exception("VoidA", 15, false), delayed_value_task_with_exception(123, 20, true),
-                          delayed_void_task_with_exception("VoidB", 10, false));
-    // Should never reach here
-    LOG("ERROR: Should have thrown exception");
+    [[maybe_unused]] auto result = co_await when_all(slow_void(threw, completed), thrower(threw, completed), slow_void(threw, completed));
     ASSERT(false && "when_all should have thrown exception");
   } catch (const std::runtime_error& e) {
     exception_msg = e.what();
-    LOG("Caught expected exception: %s", exception_msg.c_str());
     exception_caught = true;
   }
 
-  auto elapsed = t.elapsed();
-  LOG("Exception thrown after %d ms", (int)elapsed);
-
   ASSERT(exception_caught);
-  ASSERT(exception_msg.find("Task 123") != std::string::npos);  // Verify it's from task 123
-  ASSERT(elapsed >= 20);                                        // when_all waits for all tasks to complete
+  ASSERT(exception_msg.find("Task 123") != std::string::npos);
+  ASSERT(completed == 3);
   LOG("when_all mixed exception test: PASSED");
 }
 
 // Test when_any with exception (first completed task throws)
 async<void> test_when_any_exception_first() {
   LOG("=== Testing when_any with exception (first task throws) ===");
-  TimeCount t;
-  auto completed = std::make_shared<int>(0);
+  event_st losers_gate;
+  wait_group_st losers_done;
+  losers_done.add(2);
+  int completed = 0;
+
+  auto winner_throws = [](int& cnt) -> async<int> {
+    co_await sleep(0ms);
+    ++cnt;
+    throw std::runtime_error("Task 2 failed");
+    co_return 2;
+  };
 
   bool exception_caught = false;
   std::string exception_msg;
   try {
-    // Task 2 completes first (20ms) but throws
-    [[maybe_unused]] auto result =
-        co_await when_any(delayed_value_task_with_exception(1, 100, false, completed), delayed_value_task_with_exception(2, 20, true, completed),
-                          delayed_value_task_with_exception(3, 80, false, completed));
-    // Should never reach here
-    LOG("ERROR: Should have thrown exception");
+    [[maybe_unused]] auto result = co_await when_any(gated_value_task(1, losers_gate, losers_done, completed), winner_throws(completed),
+                                                     gated_value_task(3, losers_gate, losers_done, completed));
     ASSERT(false && "when_any should have thrown exception");
   } catch (const std::runtime_error& e) {
     exception_msg = e.what();
-    LOG("Caught expected exception: %s", exception_msg.c_str());
     exception_caught = true;
   }
 
-  auto elapsed = t.elapsed();
-  LOG("Exception thrown after %d ms", (int)elapsed);
-
   ASSERT(exception_caught);
-  ASSERT(exception_msg.find("Task 2") != std::string::npos);  // Verify it's from task 2
-  ASSERT(elapsed >= 20);
-  ASSERT(*completed == 1);  // Returning must not wait for the slower branches.
-  // Finish every branch before this test can stop its executor.
-  while (*completed < 3) {
-    co_await sleep(1ms);
-  }
+  ASSERT(exception_msg.find("Task 2") != std::string::npos);
+  ASSERT(completed == 1);
+
+  losers_gate.set();
+  co_await losers_done;
+  ASSERT(completed == 3);
   LOG("when_any exception first test: PASSED");
 }
 
-// Test when_any with exception (first completed task doesn't throw)
+// Test when_any with exception (first completed task doesn't throw, losers throw later)
 async<void> test_when_any_exception_later() {
   LOG("=== Testing when_any with exception (later task throws) ===");
-  TimeCount t;
-  auto completed = std::make_shared<int>(0);
+  event_st losers_gate;
+  wait_group_st losers_done;
+  losers_done.add(2);
+  int completed = 0;
 
-  // Task 2 completes first and succeeds, task 3 throws later (but is ignored)
-  auto result =
-      co_await when_any(delayed_value_task_with_exception(1, 100, true, completed), delayed_value_task_with_exception(2, 20, false, completed),
-                        delayed_value_task_with_exception(3, 80, true, completed));
+  auto winner = [](int& cnt) -> async<int> {
+    co_await sleep(0ms);
+    ++cnt;
+    co_return 2;
+  };
+  auto throwing_loser = [](int value, event_st& gate, wait_group_st& done, int& cnt) -> async<int> {
+    co_await gate;
+    ++cnt;
+    done.done();
+    throw std::runtime_error("Task " + std::to_string(value) + " failed");
+    co_return value;
+  };
 
-  auto elapsed = t.elapsed();
-  LOG("First task completed after %d ms", (int)elapsed);
-  LOG("Completed task index: %zu", result.index);
+  auto result = co_await when_any(throwing_loser(1, losers_gate, losers_done, completed), winner(completed),
+                                  throwing_loser(3, losers_gate, losers_done, completed));
 
-  // Task 2 should complete first (20ms delay) without exception
   ASSERT(result.index == 1);
-  ASSERT(elapsed >= 20);
-  ASSERT(*completed == 1);  // Returning must not wait for the slower branches.
-  // Finish every branch before this test can stop its executor.
-  while (*completed < 3) {
-    co_await sleep(1ms);
-  }
+  ASSERT(result.template get<1>() == 2);
+  ASSERT(completed == 1);
 
-  auto value = result.template get<1>();
-  LOG("Completed task value: %d", value);
-  ASSERT(value == 2);
-
+  losers_gate.set();
+  co_await losers_done;
+  ASSERT(completed == 3);
   LOG("when_any exception later test: PASSED");
 }
 
 // Test when_any with void tasks and exception
 async<void> test_when_any_void_exception() {
   LOG("=== Testing when_any with void tasks and exception ===");
-  TimeCount t;
-  auto completed = std::make_shared<int>(0);
+  event_st losers_gate;
+  wait_group_st losers_done;
+  losers_done.add(2);
+  int completed = 0;
+
+  auto winner_throws = [](int& cnt) -> async<void> {
+    co_await sleep(0ms);
+    ++cnt;
+    throw std::runtime_error("Task B failed");
+  };
 
   bool exception_caught = false;
   std::string exception_msg;
   try {
-    // Task B completes first (20ms) and throws
-    [[maybe_unused]] auto result =
-        co_await when_any(delayed_void_task_with_exception("A", 60, false, completed), delayed_void_task_with_exception("B", 20, true, completed),
-                          delayed_void_task_with_exception("C", 50, false, completed));
-    // Should never reach here
-    LOG("ERROR: Should have thrown exception");
+    [[maybe_unused]] auto result = co_await when_any(gated_void_task(losers_gate, losers_done, completed), winner_throws(completed),
+                                                     gated_void_task(losers_gate, losers_done, completed));
     ASSERT(false && "when_any should have thrown exception");
   } catch (const std::runtime_error& e) {
     exception_msg = e.what();
-    LOG("Caught expected exception: %s", exception_msg.c_str());
     exception_caught = true;
   }
 
-  auto elapsed = t.elapsed();
-  LOG("Exception thrown after %d ms", (int)elapsed);
-
   ASSERT(exception_caught);
-  ASSERT(exception_msg.find("Task B") != std::string::npos);  // Verify it's from task B
-  ASSERT(elapsed >= 20);
-  ASSERT(*completed == 1);  // Returning must not wait for the slower branches.
-  // Finish every branch before this test can stop its executor.
-  while (*completed < 3) {
-    co_await sleep(1ms);
-  }
+  ASSERT(exception_msg.find("Task B") != std::string::npos);
+  ASSERT(completed == 1);
+
+  losers_gate.set();
+  co_await losers_done;
+  ASSERT(completed == 3);
   LOG("when_any void exception test: PASSED");
 }
 
 // Test when_all with multiple exceptions (first exception should be thrown)
 async<void> test_when_all_multiple_exceptions() {
   LOG("=== Testing when_all with multiple exceptions ===");
-  TimeCount t;
+  event_st first_threw;
+  int completed = 0;
+
+  auto first_thrower = [](event_st& signal, int& cnt) -> async<int> {
+    co_await sleep(0ms);
+    ++cnt;
+    signal.set();
+    throw std::runtime_error("Task 2 failed");
+    co_return 2;
+  };
+  auto later_thrower = [](int id, event_st& signal, int& cnt) -> async<int> {
+    co_await signal;
+    co_await sleep(0ms);
+    ++cnt;
+    throw std::runtime_error("Task " + std::to_string(id) + " failed");
+    co_return id;
+  };
 
   bool exception_caught = false;
   std::string exception_msg;
   try {
-    // Multiple tasks throw, first one (by time) should be caught
     [[maybe_unused]] auto results =
-        co_await when_all(delayed_value_task_with_exception(1, 50, true), delayed_value_task_with_exception(2, 20, true),  // This one throws first
-                          delayed_value_task_with_exception(3, 40, true));
-    // Should never reach here
-    LOG("ERROR: Should have thrown exception");
+        co_await when_all(later_thrower(1, first_threw, completed), first_thrower(first_threw, completed), later_thrower(3, first_threw, completed));
     ASSERT(false && "when_all should have thrown exception");
   } catch (const std::runtime_error& e) {
     exception_msg = e.what();
-    LOG("Caught expected exception: %s", exception_msg.c_str());
     exception_caught = true;
   }
 
-  auto elapsed = t.elapsed();
-  LOG("Exception thrown after %d ms", (int)elapsed);
-
   ASSERT(exception_caught);
-  // Should be from task 2 (completes/throws first at 20ms)
   ASSERT(exception_msg.find("Task 2") != std::string::npos);
-  ASSERT(elapsed >= 50);  // when_all waits for all tasks to complete
+  ASSERT(completed == 3);
   LOG("when_all multiple exceptions test: PASSED");
 }
 
@@ -1229,10 +1166,10 @@ async<void> run_all_tests() {
 
   LOG("=== ALL EXCEPTION TESTS PASSED ===");
 #else
-  LOG("=== ALL EXCEPTION TESTS SKIPPED) ===");
+  LOG("=== ALL EXCEPTION TESTS SKIPPED ===");
 #endif
 
-  // Vector / dynamic-size when_all & when_any tests
+  // Vector / dynamic-size when_all & when_any tests (deterministic, no timing races)
   {
     std::vector<async<int>> empty_ints;
     auto empty_res = co_await when_all(std::move(empty_ints));
@@ -1243,10 +1180,7 @@ async<void> run_all_tests() {
 
     std::vector<async<int>> int_tasks;
     for (int i = 0; i < 5; ++i) {
-      int_tasks.push_back([](int idx) -> async<int> {
-        co_await sleep(std::chrono::milliseconds((5 - idx) * 5));
-        co_return idx * 10;
-      }(i));
+      int_tasks.push_back(yield_value_task(i * 10, 5 - i));
     }
     auto int_results = co_await when_all(std::move(int_tasks));
     ASSERT(int_results.size() == 5);
@@ -1258,7 +1192,7 @@ async<void> run_all_tests() {
     std::vector<async<std::unique_ptr<int>>> move_tasks;
     for (int i = 1; i <= 3; ++i) {
       move_tasks.push_back([](int v) -> async<std::unique_ptr<int>> {
-        co_await sleep(5ms);
+        co_await sleep(0ms);
         co_return std::make_unique<int>(v);
       }(i));
     }
@@ -1271,69 +1205,61 @@ async<void> run_all_tests() {
     std::vector<async<void>> void_tasks;
     for (int i = 0; i < 4; ++i) {
       void_tasks.push_back([](int& cnt) -> async<void> {
-        co_await sleep(5ms);
+        co_await sleep(0ms);
         ++cnt;
       }(void_done));
     }
     co_await when_all(std::move(void_tasks));
     ASSERT(void_done == 4);
 
+    // Shared gate & wait_group to finish losing vector when_any tasks deterministically.
+    event_st losers_gate;
+    wait_group_st losers_done;
+    int ignored_completed = 0;
+
     // Vector when_any<int>
+    losers_done.add(2);
     std::vector<async<int>> any_ints;
-    any_ints.push_back([]() -> async<int> {
-      co_await sleep(40ms);
-      co_return 100;
-    }());
-    any_ints.push_back([]() -> async<int> {
-      co_await sleep(5ms);
-      co_return 200;
-    }());
-    any_ints.push_back([]() -> async<int> {
-      co_await sleep(40ms);
-      co_return 300;
-    }());
+    any_ints.push_back(gated_value_task(100, losers_gate, losers_done, ignored_completed));
+    any_ints.push_back(yield_value_task(200, 1));
+    any_ints.push_back(gated_value_task(300, losers_gate, losers_done, ignored_completed));
     auto [winner_idx, winner_val] = co_await when_any(std::move(any_ints));
-    ASSERT(winner_idx == 1);
-    ASSERT(winner_val == 200);
+    ASSERT(winner_idx == 1 && winner_val == 200);
 
     // Move-only vector when_any
+    losers_done.add(1);
     std::vector<async<std::unique_ptr<int>>> any_moves;
-    any_moves.push_back([]() -> async<std::unique_ptr<int>> {
-      co_await sleep(40ms);
+    any_moves.push_back([](event_st& gate, wait_group_st& done) -> async<std::unique_ptr<int>> {
+      co_await gate;
+      done.done();
       co_return std::make_unique<int>(1);
-    }());
+    }(losers_gate, losers_done));
     any_moves.push_back([]() -> async<std::unique_ptr<int>> {
-      co_await sleep(5ms);
+      co_await sleep(0ms);
       co_return std::make_unique<int>(2);
     }());
     auto move_result = co_await when_any(std::move(any_moves));
-    ASSERT(move_result.first == 1);
-    ASSERT(move_result.second && *move_result.second == 2);
+    ASSERT(move_result.first == 1 && move_result.second && *move_result.second == 2);
 
     // Vector when_any<void>
+    losers_done.add(1);
     std::vector<async<void>> any_voids;
-    any_voids.push_back([]() -> async<void> {
-      co_await sleep(40ms);
-    }());
-    any_voids.push_back([]() -> async<void> {
-      co_await sleep(5ms);
-    }());
+    any_voids.push_back(gated_void_task(losers_gate, losers_done, ignored_completed));
+    int winner_completed = 0;
+    any_voids.push_back(yield_void_task(1, winner_completed));
     size_t void_winner = co_await when_any(std::move(any_voids));
-    ASSERT(void_winner == 1);
+    ASSERT(void_winner == 1 && winner_completed == 1);
 
 #ifndef CORO_DISABLE_EXCEPTION
     // Vector when_all exception propagation
     {
       std::vector<async<int>> err_tasks;
       err_tasks.push_back([]() -> async<int> {
-        co_await sleep(5ms);
+        co_await sleep(0ms);
         throw std::runtime_error("vec when_all boom");
         co_return 1;
       }());
-      err_tasks.push_back([]() -> async<int> {
-        co_await sleep(20ms);
-        co_return 2;
-      }());
+      err_tasks.push_back(yield_value_task(2, 2));
       bool caught = false;
       try {
         (void)co_await when_all(std::move(err_tasks));
@@ -1346,16 +1272,14 @@ async<void> run_all_tests() {
 
     // Vector when_any exception propagation
     {
+      losers_done.add(1);
       std::vector<async<int>> err_any;
       err_any.push_back([]() -> async<int> {
-        co_await sleep(5ms);
+        co_await sleep(0ms);
         throw std::runtime_error("vec when_any boom");
         co_return 1;
       }());
-      err_any.push_back([]() -> async<int> {
-        co_await sleep(30ms);
-        co_return 2;
-      }());
+      err_any.push_back(gated_value_task(2, losers_gate, losers_done, ignored_completed));
       bool caught = false;
       try {
         (void)co_await when_any(std::move(err_any));
@@ -1367,8 +1291,8 @@ async<void> run_all_tests() {
     }
 #endif
 
-    // Give losing when_any tasks time to complete cleanly before leak check.
-    co_await sleep(60ms);
+    losers_gate.set();
+    co_await losers_done;
   }
 }
 

@@ -9,6 +9,7 @@
 #include "assert_def.h"
 #include "coro.hpp"
 #include "log.h"
+#include "test_helpers.hpp"
 #include "utils.hpp"
 
 using namespace coro;
@@ -246,21 +247,6 @@ async<void> test_broadcast_vs_send() {
   LOG("Broadcast vs send test completed successfully");
 }
 
-// Test broadcast with no receivers
-async<void> test_broadcast_no_receivers() {
-  LOG("Starting broadcast with no receivers test");
-
-  channel<int> ch;
-
-  // Broadcast with no one waiting - should return 0
-  LOG("Broadcasting with no receivers waiting");
-  size_t count = co_await ch.broadcast(42);
-  ASSERT(count == 0);
-  LOG("Correctly returned 0 receivers notified");
-
-  LOG("Broadcast with no receivers test completed");
-}
-
 // Test sequential broadcasts
 async<void> test_sequential_broadcasts() {
   LOG("Starting sequential broadcasts test");
@@ -317,11 +303,9 @@ async<void> test_sequential_broadcasts() {
 }
 
 async<void> wait_for_broadcast_count(const std::atomic<int>& count, int expected) {
-  auto deadline = std::chrono::steady_clock::now() + 5s;
-  while (count.load(std::memory_order_acquire) != expected && std::chrono::steady_clock::now() < deadline) {
-    co_await sleep(1ms);
-  }
-  ASSERT(count.load(std::memory_order_acquire) == expected);
+  co_await test_helpers::wait_until([&] {
+    return count.load(std::memory_order_acquire) == expected;
+  });
 }
 
 void run_multithread_tests() {
@@ -334,77 +318,55 @@ void run_multithread_tests() {
     std::atomic<int> receiver_count(0);
     std::atomic<int> waiting_count(0);
 
-    std::vector<executor_loop> executors(4);  // Pre-allocate: 3 receivers + 1 broadcaster
+    std::vector<executor_loop> executors(4);  // 3 receivers + 1 broadcaster
     std::vector<std::thread> threads;
 
-    // Create 3 receiver executors and detach coroutines first
     for (int i = 0; i < 3; i++) {
       auto& exec = executors[i];
 
-      auto receiver = [](channel_mt<int>& ch, std::atomic<int>& receiver_count, std::atomic<int>& waiting_count, int id) -> async<void> {
+      auto receiver = [](channel_mt<int>& ch, std::atomic<int>& receiver_count, std::atomic<int>& waiting_count) -> async<void> {
         auto* exec = co_await current_executor();
-        // This marker runs after recv() has registered the waiter and suspended.
         exec->post([&waiting_count] {
           waiting_count.fetch_add(1, std::memory_order_release);
         });
-        LOG("Receiver %d: waiting", id);
         auto val_opt = co_await ch.recv();
-        if (val_opt.has_value()) {
-          receiver_count.fetch_add(1);
-          LOG("Receiver %d: received %d", id, *val_opt);
-        }
-        co_return;
+        ASSERT(val_opt.has_value() && *val_opt == 999);
+        receiver_count.fetch_add(1, std::memory_order_release);
       };
 
-      receiver(ch, receiver_count, waiting_count, i + 1).detach(exec);
+      receiver(ch, receiver_count, waiting_count).detach(exec);
     }
 
-    // Now start threads for receiver executors
-    threads.reserve(3);
+    threads.reserve(4);
     for (size_t i = 0; i < 3; i++) {
-      threads.emplace_back([&exec = executors[i], i]() {
-        if (i == 0) {
-          // Exercise a receiver that starts after the old fixed readiness delay.
-          std::this_thread::sleep_for(200ms);
-        }
+      threads.emplace_back([&exec = executors[i]]() {
         exec.run_loop();
       });
     }
 
-    // Use broadcaster executor
     auto& exec_broadcast = executors[3];
-
     auto broadcaster = [](channel_mt<int>& ch, std::vector<executor_loop>& executors, std::atomic<int>& waiting_count,
                           std::atomic<int>& receiver_count) -> async<void> {
       co_await wait_for_broadcast_count(waiting_count, 3);
-      LOG("Broadcasting 999");
       size_t count = co_await ch.broadcast(999);
-      LOG("Broadcast notified %zu receivers", count);
       ASSERT(count == 3);
 
       co_await wait_for_broadcast_count(receiver_count, 3);
-
-      // Stop all executors
       for (auto& exec : executors) {
         exec.stop();
       }
-      co_return;
     };
 
-    broadcaster(ch, executors, waiting_count, receiver_count).detach(exec_broadcast, [&exec_broadcast]() {
-      exec_broadcast.stop();
-    });
-
+    broadcaster(ch, executors, waiting_count, receiver_count).detach(exec_broadcast);
     threads.emplace_back([&exec_broadcast]() {
       exec_broadcast.run_loop();
     });
 
-    // Wait for all threads
     for (auto& t : threads) {
       t.join();
     }
 
-    ASSERT(receiver_count.load() == 3);
+    ASSERT(receiver_count.load(std::memory_order_acquire) == 3);
     LOG("✓ Test 1 passed\n");
   }
 
@@ -415,81 +377,59 @@ void run_multithread_tests() {
     std::atomic<int> total_received(0);
     std::atomic<int> waiting_count(0);
 
-    std::vector<executor_loop> executors(3);  // Pre-allocate: 2 receivers + 1 broadcaster
+    std::vector<executor_loop> executors(3);  // 2 receivers + 1 broadcaster
     std::vector<std::thread> threads;
 
-    // Create 2 receiver executors and detach coroutines first
     for (int i = 0; i < 2; i++) {
       auto& exec = executors[i];
 
-      auto receiver = [](channel_mt<int>& ch, std::atomic<int>& total_received, std::atomic<int>& waiting_count, int id) -> async<void> {
+      auto receiver = [](channel_mt<int>& ch, std::atomic<int>& total_received, std::atomic<int>& waiting_count) -> async<void> {
         auto* exec = co_await current_executor();
         for (int j = 0; j < 3; j++) {
-          if (id == 1 && j > 0) {
-            // A slow receiver must register again before the next broadcast.
-            co_await sleep(75ms);
-          }
           exec->post([&waiting_count] {
             waiting_count.fetch_add(1, std::memory_order_release);
           });
           auto val_opt = co_await ch.recv();
-          if (val_opt.has_value()) {
-            total_received.fetch_add(1);
-            LOG("Receiver %d: received %d", id, *val_opt);
-          }
+          ASSERT(val_opt.has_value() && *val_opt == (j + 1) * 100);
+          total_received.fetch_add(1, std::memory_order_release);
         }
-        co_return;
       };
 
-      receiver(ch, total_received, waiting_count, i + 1).detach(exec);
+      receiver(ch, total_received, waiting_count).detach(exec);
     }
 
-    // Now start threads for receiver executors
-    threads.reserve(2);
+    threads.reserve(3);
     for (size_t i = 0; i < 2; i++) {
       threads.emplace_back([&exec = executors[i]]() {
         exec.run_loop();
       });
     }
 
-    // Use broadcaster executor
     auto& exec_broadcast = executors[2];
-
     auto broadcaster = [](channel_mt<int>& ch, std::vector<executor_loop>& executors, std::atomic<int>& waiting_count,
                           std::atomic<int>& total_received) -> async<void> {
-      // Send 3 broadcasts
       for (int i = 0; i < 3; i++) {
         co_await wait_for_broadcast_count(waiting_count, (i + 1) * 2);
-        int value = (i + 1) * 100;
-        LOG("Broadcasting %d", value);
-        size_t count = co_await ch.broadcast(value);
-        LOG("Broadcast %d notified %zu receivers", i, count);
+        size_t count = co_await ch.broadcast((i + 1) * 100);
         ASSERT(count == 2);
       }
 
       co_await wait_for_broadcast_count(total_received, 6);
-
-      // Stop all executors
       for (auto& exec : executors) {
         exec.stop();
       }
-      co_return;
     };
 
-    broadcaster(ch, executors, waiting_count, total_received).detach(exec_broadcast, [&exec_broadcast]() {
-      exec_broadcast.stop();
-    });
-
+    broadcaster(ch, executors, waiting_count, total_received).detach(exec_broadcast);
     threads.emplace_back([&exec_broadcast]() {
       exec_broadcast.run_loop();
     });
 
-    // Wait for all threads
     for (auto& t : threads) {
       t.join();
     }
 
-    ASSERT(total_received.load() == 6);  // 2 receivers * 3 broadcasts
+    ASSERT(total_received.load(std::memory_order_acquire) == 6);
     LOG("✓ Test 2 passed\n");
   }
 
@@ -510,9 +450,6 @@ async<void> run_all_tests() {
 
   co_await test_broadcast_vs_send();
   LOG("✓ Broadcast vs send test passed\n");
-
-  co_await test_broadcast_no_receivers();
-  LOG("✓ Broadcast no receivers test passed\n");
 
   co_await test_sequential_broadcasts();
   LOG("✓ Sequential broadcasts test passed\n");

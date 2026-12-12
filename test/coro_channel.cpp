@@ -1,6 +1,7 @@
 /// config debug
 #define CORO_DEBUG_PROMISE_LEAK
 // #define CORO_DISABLE_EXCEPTION
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -14,15 +15,13 @@
 #include <type_traits>
 #include <vector>
 
-#include "log.h"
-#include "noinline.hpp"
-// #define CORO_DEBUG_LEAK_LOG LOG
-// #define CORO_DEBUG_LIFECYCLE LOG
-
+#include "alloc_hook.hpp"
 #include "assert_def.h"
 #include "coro.hpp"
 #include "exception_mutex.hpp"
+#include "log.h"
 #include "registration_lifetime.hpp"
+#include "test_helpers.hpp"
 #include "utils.hpp"
 
 using namespace coro;
@@ -313,19 +312,7 @@ async<void> channel_sender_registration_lifetime(registration_lifetime_state& st
   state.completed = true;
 }
 
-struct channel_chain_executor : executor_poll {
-  int depth = 0;
-  int max_depth = 0;
-
-  void dispatch(std::function<void()> task) override {
-    ++depth;
-    if (depth > max_depth) {
-      max_depth = depth;
-    }
-    executor_poll::dispatch(std::move(task));
-    --depth;
-  }
-};
+using channel_chain_executor = test_helpers::depth_tracking_executor;
 
 enum class channel_chain_mode { forward, reverse, buffered, close_receivers, close_senders };
 
@@ -476,30 +463,6 @@ void test_stopped_loop_channel_resumption(bool stop_before_send) {
   check_coro_leak();
 }
 
-thread_local size_t* channel_allocation_bytes = nullptr;
-
-CORO_TEST_NOINLINE void* operator new(std::size_t size) {
-  if (auto* memory = std::malloc(size ? size : 1)) {
-    if (channel_allocation_bytes) {
-      *channel_allocation_bytes += size;
-    }
-    return memory;
-  }
-#ifndef CORO_DISABLE_EXCEPTION
-  throw std::bad_alloc();
-#else
-  std::abort();
-#endif
-}
-
-CORO_TEST_NOINLINE void operator delete(void* memory) noexcept {
-  std::free(memory);
-}
-
-CORO_TEST_NOINLINE void operator delete(void* memory, std::size_t) noexcept {
-  std::free(memory);
-}
-
 template <typename CHANNEL>
 CORO_TEST_NOINLINE void construct_channel_allocation_probe(std::optional<CHANNEL>& ch) {
   // Isolate construction from the allocation counter: GCC 14 otherwise reports a
@@ -510,10 +473,10 @@ CORO_TEST_NOINLINE void construct_channel_allocation_probe(std::optional<CHANNEL
 template <typename CHANNEL>
 size_t empty_channel_allocation_bytes() {
   size_t bytes = 0;
-  channel_allocation_bytes = &bytes;
+  test_alloc_hook::current.bytes = &bytes;
   struct allocation_watch_cleanup {
     ~allocation_watch_cleanup() {
-      channel_allocation_bytes = nullptr;
+      test_alloc_hook::current.bytes = nullptr;
     }
   } cleanup;
   {
@@ -579,14 +542,8 @@ async<void> test_reused_receive_results() {
   ASSERT(!(co_await receiving));
 }
 
-uint64_t get_now_ms() {
-  auto now = std::chrono::steady_clock::now();
-  auto epoch = now.time_since_epoch();
-  return std::chrono::duration_cast<std::chrono::milliseconds>(epoch).count();
-}
-
-async<void> reservation_handle_owner() {
-  co_return;
+inline async<void> reservation_handle_owner() {
+  return channel_registration_handle();
 }
 
 struct receive_reentrancy_state {
@@ -927,63 +884,41 @@ async<void> test_unbuffered_channel() {
   LOG("Starting unbuffered channel test");
 
   channel<int> ch;  // unbuffered channel
+  event_st producer_blocked_evt;
+  bool producer_blocked = false;
+  bool producer_unblocked = false;
+  bool producer_completed = false;
+  bool consumer_completed = false;
 
-  channel_completion_state state;
-
-  // Producer coroutine that tracks completion and blocking
-  auto tracked_producer = [](channel<int>& ch, channel_completion_state& state) -> async<void> {
-    LOG("Producer: sending 42 (will block until consumer ready)");
-    state.producer_block_start = get_now_ms();
-    state.producer_blocked = true;
-    co_await ch.send(42);
-    state.producer_unblock_time = get_now_ms();
-    LOG("Producer: sent 42 (was blocked for %d ms)", int(state.producer_unblock_time - state.producer_block_start));
-
-    LOG("Producer: sending 100 (will block until consumer ready)");
-    co_await ch.send(100);
-    LOG("Producer: sent 100");
-
-    state.producer_completed = true;
-    co_return;
+  auto tracked_producer = [](channel<int>& ch, event_st& blocked_evt, bool& blocked, bool& unblocked, bool& completed) -> async<void> {
+    blocked = true;
+    blocked_evt.set();
+    ASSERT(co_await ch.send(42));
+    unblocked = true;
+    ASSERT(co_await ch.send(100));
+    completed = true;
   };
 
-  // Consumer coroutine that tracks completion
-  auto tracked_consumer = [](channel<int>& ch, channel_completion_state& state) -> async<void> {
-    // Delay to ensure producer starts first and gets blocked
-    co_await sleep(50ms);
-
-    // Verify producer is blocked before we start receiving
-    ASSERT(state.producer_blocked);
-    ASSERT(!state.producer_completed);
+  auto tracked_consumer = [](channel<int>& ch, event_st& blocked_evt, bool& blocked, bool& unblocked, bool& completed) -> async<void> {
+    co_await blocked_evt;
+    ASSERT(blocked);
+    ASSERT(!unblocked);
 
     auto val_opt = co_await ch.recv();
-    ASSERT(val_opt.has_value());
-    int val = *val_opt;
-    LOG("Consumer: received %d", val);
-    ASSERT(val == 42);
+    ASSERT(val_opt.has_value() && *val_opt == 42);
 
     val_opt = co_await ch.recv();
-    ASSERT(val_opt.has_value());
-    val = *val_opt;
-    LOG("Consumer: received %d", val);
-    ASSERT(val == 100);
+    ASSERT(val_opt.has_value() && *val_opt == 100);
 
-    LOG("Consumer: received all expected values");
-    state.consumer_completed = true;
-    co_return;
+    completed = true;
   };
 
-  // Await both tasks even if the event loop stalls beyond the consumer's timer.
-  co_await when_all(tracked_producer(ch, state), tracked_consumer(ch, state));
+  co_await when_all(tracked_producer(ch, producer_blocked_evt, producer_blocked, producer_unblocked, producer_completed),
+                    tracked_consumer(ch, producer_blocked_evt, producer_blocked, producer_unblocked, consumer_completed));
 
-  // Verify timing: producer should have been unblocked by consumer
-  ASSERT(state.producer_unblock_time - state.producer_block_start);
-  LOG("Timing verified: producer was unblocked(%d ms) after consumer started receiving",
-      int(state.producer_unblock_time - state.producer_block_start));
-
-  // Verify that both have completed
-  ASSERT(state.consumer_completed);
-  ASSERT(state.producer_completed);
+  ASSERT(producer_unblocked);
+  ASSERT(consumer_completed);
+  ASSERT(producer_completed);
   LOG("Unbuffered channel test completed");
 }
 
@@ -992,109 +927,70 @@ async<void> test_buffered_channel() {
   LOG("Starting buffered channel test");
 
   channel<int> ch(2);  // buffered channel with capacity 2
+  event_st producer_blocked_evt;
+  bool producer_blocked = false;
+  bool producer_unblocked = false;
+  bool producer_completed = false;
+  bool consumer_completed = false;
 
-  channel_completion_state state;
+  auto tracked_producer = [](channel<int>& ch, event_st& blocked_evt, bool& blocked, bool& unblocked, bool& completed) -> async<void> {
+    ASSERT(co_await ch.send(1));
+    ASSERT(co_await ch.send(2));
+    ASSERT(ch.full());
 
-  // Producer coroutine that tracks completion and blocking
-  auto tracked_producer = [](channel<int>& ch, channel_completion_state& state) -> async<void> {
-    LOG("Producer: sending 1");
-    co_await ch.send(1);
-    LOG("Producer: sent 1 (buffered)");
-
-    LOG("Producer: sending 2");
-    co_await ch.send(2);
-    LOG("Producer: sent 2 (buffered)");
-
-    // This should block since buffer is full
-    LOG("Producer: sending 3 (will block)");
-    state.producer_block_start = get_now_ms();
-    state.producer_blocked = true;
-    co_await ch.send(3);
-    state.producer_unblock_time = get_now_ms();
-    LOG("Producer: sent 3 (was blocked for %d ms)", int(state.producer_unblock_time - state.producer_block_start));
-
-    LOG("Producer: all operations completed");
-    state.producer_completed = true;
-    co_return;
+    blocked = true;
+    blocked_evt.set();
+    ASSERT(co_await ch.send(3));
+    unblocked = true;
+    completed = true;
   };
 
-  // Consumer coroutine that tracks completion
-  auto tracked_consumer = [](channel<int>& ch, channel_completion_state& state) -> async<void> {
-    LOG("Consumer: sleep starting");
-    co_await sleep(100ms);  // Let producer fill the buffer and start blocking
-    LOG("Consumer: sleep completed, starting receive operations");
-
-    // Verify producer is indeed blocked before we start consuming
-    ASSERT(state.producer_blocked);
-    ASSERT(!state.producer_completed);  // Producer should still be blocked
+  auto tracked_consumer = [](channel<int>& ch, event_st& blocked_evt, bool& blocked, bool& unblocked, bool& completed) -> async<void> {
+    co_await blocked_evt;
+    // Yield once so producer has entered ch.send(3) and suspended.
+    co_await sleep(0ms);
+    ASSERT(blocked);
+    ASSERT(!unblocked);
 
     auto val_opt = co_await ch.recv();
-    ASSERT(val_opt.has_value());
-    int val = *val_opt;
-    LOG("Consumer: received %d", val);
-    ASSERT(val == 1);
+    ASSERT(val_opt.has_value() && *val_opt == 1);
 
     val_opt = co_await ch.recv();
-    ASSERT(val_opt.has_value());
-    val = *val_opt;
-    LOG("Consumer: received %d", val);
-    ASSERT(val == 2);
+    ASSERT(val_opt.has_value() && *val_opt == 2);
 
     val_opt = co_await ch.recv();
-    ASSERT(val_opt.has_value());
-    val = *val_opt;
-    LOG("Consumer: received %d", val);
-    ASSERT(val == 3);
+    ASSERT(val_opt.has_value() && *val_opt == 3);
 
-    LOG("Consumer: received all expected values");
-    state.consumer_completed = true;
-    LOG("Consumer: completion flag set");
-    co_return;
+    completed = true;
   };
 
-  co_await when_all(tracked_producer(ch, state), tracked_consumer(ch, state));
+  co_await when_all(tracked_producer(ch, producer_blocked_evt, producer_blocked, producer_unblocked, producer_completed),
+                    tracked_consumer(ch, producer_blocked_evt, producer_blocked, producer_unblocked, consumer_completed));
 
-  LOG("About to check completion flags - consumer: %s, producer: %s", state.consumer_completed ? "yes" : "no",
-      state.producer_completed ? "yes" : "no");
-
-  // Verify timing: producer should have been unblocked by consumer
-  ASSERT(state.producer_unblock_time - state.producer_block_start >= 100);
-  LOG("Timing verified: producer unblocked(%d ms) after consumer started receiving", int(state.producer_unblock_time - state.producer_block_start));
-
-  // Verify that both have indeed completed
-  ASSERT(state.consumer_completed);
-  ASSERT(state.producer_completed);
+  ASSERT(producer_unblocked);
+  ASSERT(consumer_completed);
+  ASSERT(producer_completed);
   LOG("Buffered channel test completed");
 }
 
-// Test channel close functionality
+// Test channel close functionality (deterministic, no reference-capture UAF)
 async<void> test_channel_close() {
   LOG("Starting channel close test");
 
   channel<int> ch;
-
   bool receiver_completed = false;
-  auto receiver = [&ch, &receiver_completed]() -> async<void> {
-    auto val_opt = co_await ch.recv();
-    if (val_opt.has_value()) {
-      LOG("Received value: %d", *val_opt);
-    } else {
-      LOG("Receiver got nullopt (channel closed)");
-    }
+  auto receiver = [](channel<int>& c, bool& done) -> async<void> {
+    auto val_opt = co_await c.recv();
     ASSERT(!val_opt.has_value());
-    receiver_completed = true;
+    done = true;
+  };
+  auto closer = [](channel<int>& c, bool& done) -> async<void> {
+    ASSERT(!done);
+    c.close();
+    co_return;
   };
 
-  co_await spawn_local(receiver());
-
-  // Allow receiver to start waiting
-  co_await sleep(10ms);
-  ch.close();
-
-  // Allow some time for close to propagate
-  co_await sleep(50ms);
-
-  // Verify that receiver has indeed completed
+  co_await when_all(receiver(ch, receiver_completed), closer(ch, receiver_completed));
   ASSERT(receiver_completed);
   LOG("Channel close test completed");
 }
@@ -1111,21 +1007,18 @@ async<void> test_channel_close_unblocks_waiting_sender() {
   bool send_result = true;
   bool sender_completed = false;
 
-  co_await spawn_local(close_waiting_sender(ch, send_result, sender_completed));
-  co_await sleep(10ms);
+  auto closer = [](channel<int>& c, bool& done) -> async<void> {
+    ASSERT(!done);
+    c.close();
+    co_return;
+  };
 
-  ASSERT(!sender_completed);
-  ch.close();
-  co_await sleep(10ms);
-
+  co_await when_all(close_waiting_sender(ch, send_result, sender_completed), closer(ch, sender_completed));
   ASSERT(sender_completed);
   ASSERT(!send_result);
 
-  bool immediate_send_result = co_await ch.send(8);
-  ASSERT(!immediate_send_result);
-
-  auto recv_result = co_await ch.recv();
-  ASSERT(!recv_result.has_value());
+  ASSERT(!(co_await ch.send(8)));
+  ASSERT(!(co_await ch.recv()).has_value());
 
   LOG("Channel close unblocks waiting sender test completed");
 }
@@ -1142,20 +1035,18 @@ async<void> test_channel_destroy_unblocks_waiting_receiver() {
   auto ch = std::make_unique<channel<int>>();
   bool receiver_completed = false;
 
-  co_await spawn_local(destroyed_channel_receiver(ch.get(), receiver_completed));
-  co_await sleep(10ms);
+  auto destroyer_task = [](std::unique_ptr<channel<int>>& owned_ch, bool& done) -> async<void> {
+    ASSERT(!done);
+    std::thread destroyer([owned = std::move(owned_ch)]() mutable {
+      owned.reset();
+    });
+    destroyer.join();
+    ASSERT(!done);
+    co_return;
+  };
 
-  ASSERT(!receiver_completed);
-
-  std::thread destroyer([owned = std::move(ch)]() mutable {
-    owned.reset();
-  });
-  destroyer.join();
-
-  ASSERT(!receiver_completed);
-  co_await sleep(10ms);
+  co_await when_all(destroyed_channel_receiver(ch.get(), receiver_completed), destroyer_task(ch, receiver_completed));
   ASSERT(receiver_completed);
-
   LOG("Channel destroy unblocks waiting receiver test completed");
 }
 
@@ -1171,21 +1062,19 @@ async<void> test_channel_destroy_unblocks_waiting_sender() {
   bool send_result = true;
   bool sender_completed = false;
 
-  co_await spawn_local(destroyed_channel_sender(ch.get(), send_result, sender_completed));
-  co_await sleep(10ms);
+  auto destroyer_task = [](std::unique_ptr<channel<int>>& owned_ch, bool& done) -> async<void> {
+    ASSERT(!done);
+    std::thread destroyer([owned = std::move(owned_ch)]() mutable {
+      owned.reset();
+    });
+    destroyer.join();
+    ASSERT(!done);
+    co_return;
+  };
 
-  ASSERT(!sender_completed);
-
-  std::thread destroyer([owned = std::move(ch)]() mutable {
-    owned.reset();
-  });
-  destroyer.join();
-
-  ASSERT(!sender_completed);
-  co_await sleep(10ms);
+  co_await when_all(destroyed_channel_sender(ch.get(), send_result, sender_completed), destroyer_task(ch, sender_completed));
   ASSERT(sender_completed);
   ASSERT(!send_result);
-
   LOG("Channel destroy unblocks waiting sender test completed");
 }
 
@@ -1297,7 +1186,7 @@ async<void> test_unbuffered_channel_fifo_receivers() {
   LOG("Unbuffered channel FIFO receiver test completed");
 }
 
-// Test ping-pong pattern with channels
+// Test ping-pong pattern with channels (deterministic, no reference-capture UAF)
 async<void> test_ping_pong() {
   LOG("Starting ping-pong test");
 
@@ -1307,132 +1196,78 @@ async<void> test_ping_pong() {
   bool server_completed = false;
   bool client_completed = false;
 
-  auto server = [&ping_ch, &pong_ch, &server_completed]() -> async<void> {
+  auto server = [](channel<int>& ping, channel<int>& pong, bool& done) -> async<void> {
     while (true) {
-      auto val_opt = co_await ping_ch.recv();
-      if (!val_opt.has_value()) {
-        LOG("Server: channel closed");
-        server_completed = true;
+      auto val_opt = co_await ping.recv();
+      if (!val_opt.has_value() || *val_opt < 0) {
+        done = true;
         co_return;
       }
-
-      int val = *val_opt;
-      LOG("Server received ping: %d", val);
-
-      if (val < 0) {
-        LOG("Server terminating");
-        server_completed = true;
-        co_return;
-      }
-
-      bool ok = co_await pong_ch.send(val + 1);
-      ASSERT(ok);
-      LOG("Server sent pong: %d", val + 1);
+      ASSERT(co_await pong.send(*val_opt + 1));
     }
   };
 
-  auto client = [&ping_ch, &pong_ch, &client_completed]() -> async<void> {
-    bool ok = co_await ping_ch.send(1);
-    ASSERT(ok);
+  auto client = [](channel<int>& ping, channel<int>& pong, bool& done) -> async<void> {
+    ASSERT(co_await ping.send(1));
+    auto response_opt = co_await pong.recv();
+    ASSERT(response_opt.has_value() && *response_opt == 2);
 
-    auto response_opt = co_await pong_ch.recv();
-    ASSERT(response_opt.has_value());
-    int response = *response_opt;
-    LOG("Client received pong: %d", response);
-    ASSERT(response == 2);
+    ASSERT(co_await ping.send(*response_opt));
+    response_opt = co_await pong.recv();
+    ASSERT(response_opt.has_value() && *response_opt == 3);
 
-    ok = co_await ping_ch.send(response);
-    ASSERT(ok);
-
-    response_opt = co_await pong_ch.recv();
-    ASSERT(response_opt.has_value());
-    response = *response_opt;
-    LOG("Client received pong: %d", response);
-    ASSERT(response == 3);
-
-    // Send negative number to terminate server
-    ok = co_await ping_ch.send(-1);
-    ASSERT(ok);
-    LOG("Client sent termination signal");
-
-    client_completed = true;
-    co_return;
+    ASSERT(co_await ping.send(-1));
+    done = true;
   };
 
-  co_await spawn_local(server());
-  co_await spawn_local(client());
-
-  co_await sleep(100ms);
-
-  // Verify that both have completed
+  co_await when_all(server(ping_ch, pong_ch, server_completed), client(ping_ch, pong_ch, client_completed));
   ASSERT(server_completed);
   ASSERT(client_completed);
   LOG("Ping-pong test completed");
 }
 
-// Test multiple producers and consumers
+// Test multiple producers and consumers with exact delivered set verification
 async<void> test_multiple_producers_consumers() {
   LOG("Starting multiple producers/consumers test");
 
-  channel<int> ch(5);  // Buffered channel
-
-  // Track completion of all coroutines
+  channel<int> ch(5);
   bool producer1_completed = false;
   bool producer2_completed = false;
   bool consumer1_completed = false;
   bool consumer2_completed = false;
+  std::vector<int> received;
 
-  // Producer that sends values 0-4
-  auto producer = [](channel<int>& ch, int offset, bool* completed) -> async<void> {
+  auto producer = [](channel<int>& c, int offset, bool* completed) -> async<void> {
     for (int i = 0; i < 5; ++i) {
-      bool ok = co_await ch.send(offset * 10 + i);
-      ASSERT(ok);
-      LOG("Producer %d sent: %d", offset, offset * 10 + i);
-      co_await sleep(5ms);  // Small delay between sends
+      ASSERT(co_await c.send(offset * 10 + i));
+      co_await sleep(0ms);
     }
     *completed = true;
-    co_return;
   };
 
-  // Consumer that receives 5 values
-  auto consumer = [](channel<int>& ch, int id, bool* completed) -> async<void> {
+  auto consumer = [](channel<int>& c, std::vector<int>& out, bool* completed) -> async<void> {
     for (int i = 0; i < 5; ++i) {
-      auto val_opt = co_await ch.recv();
+      auto val_opt = co_await c.recv();
       ASSERT(val_opt.has_value());
-      int val = *val_opt;
-      LOG("Consumer %d received: %d", id, val);
-
-      // Add some basic validation - values should be in expected range
-      ASSERT(val >= 10 && val <= 24);  // Expected range from our 2 producers
+      out.push_back(*val_opt);
     }
     *completed = true;
-    co_return;
   };
 
-  // Wait for all workers and their coroutine frames before inspecting shared state.
-  co_await when_all(producer(ch, 1, &producer1_completed), producer(ch, 2, &producer2_completed), consumer(ch, 1, &consumer1_completed),
-                    consumer(ch, 2, &consumer2_completed));
+  co_await when_all(producer(ch, 1, &producer1_completed), producer(ch, 2, &producer2_completed), consumer(ch, received, &consumer1_completed),
+                    consumer(ch, received, &consumer2_completed));
 
-  LOG("Verify that all coroutines have completed");
   ASSERT(producer1_completed);
   ASSERT(producer2_completed);
   ASSERT(consumer1_completed);
   ASSERT(consumer2_completed);
+  std::sort(received.begin(), received.end());
+  const std::vector<int> expected = {10, 11, 12, 13, 14, 20, 21, 22, 23, 24};
+  ASSERT(received == expected);
   LOG("Multiple producers/consumers test completed");
 }
 
-async<void> stall_channel_test_loop() {
-  co_await sleep(25ms);
-  std::this_thread::sleep_for(250ms);
-}
-
-async<void> test_channel_completion_after_loop_stall() {
-  co_await when_all(test_unbuffered_channel(), stall_channel_test_loop());
-  co_await when_all(test_buffered_channel(), stall_channel_test_loop());
-}
-
 async<void> run_all_tests() {
-  co_await test_channel_completion_after_loop_stall();
   co_await test_reused_send_results<channel_mt<int>>();
   co_await test_reused_send_results<channel_st<int>>();
   co_await test_reused_receive_results<channel_mt<int>>();

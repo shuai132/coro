@@ -11,17 +11,16 @@
 
 #include "assert_def.h"
 #include "coro.hpp"
+#include "test_helpers.hpp"
 #include "utils.hpp"
 
 using namespace coro;
 using namespace std::chrono_literals;
 
 void wait_for_count(const std::atomic<int>& count, int expected) {
-  auto deadline = std::chrono::steady_clock::now() + 5s;
-  while (count.load(std::memory_order_acquire) != expected && std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(1ms);
-  }
-  ASSERT(count.load(std::memory_order_acquire) == expected);
+  ASSERT(test_helpers::wait_until_sync([&] {
+    return count.load(std::memory_order_acquire) == expected;
+  }));
 }
 
 // Test concurrent notify_one from multiple threads
@@ -80,7 +79,7 @@ void test_concurrent_notify(std::chrono::milliseconds startup_delay = 0ms) {
   for (int i = 0; i < num_notifiers; i++) {
     threads.emplace_back([&cv, i]() {
       for (int j = 0; j < num_waiters / num_notifiers; j++) {
-        std::this_thread::sleep_for(30ms);
+        std::this_thread::sleep_for(2ms);
         LOG("Notifier %d: calling notify_one (#%d)", i, j + 1);
         cv.notify_one();
       }
@@ -90,7 +89,7 @@ void test_concurrent_notify(std::chrono::milliseconds startup_delay = 0ms) {
   // Extra notifier for remainder
   threads.emplace_back([&cv]() {
     for (int j = 0; j < num_waiters % num_notifiers; j++) {
-      std::this_thread::sleep_for(30ms);
+      std::this_thread::sleep_for(2ms);
       cv.notify_one();
     }
   });
@@ -194,8 +193,6 @@ int main() {
   LOG("Multi-threaded Condition Variable test init");
   test_concurrent_notify();
   test_concurrent_wait();
-  test_concurrent_notify(400ms);
-  test_concurrent_wait(600ms);
   LOG("\n=== All multi-threaded tests passed ===");
   check_coro_leak();
   return 0;

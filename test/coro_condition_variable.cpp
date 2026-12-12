@@ -1,19 +1,18 @@
 /// config debug
 #define CORO_DEBUG_PROMISE_LEAK
-// #define CORO_DISABLE_EXCEPTION
-#include "log.h"
-// #define CORO_DEBUG_LEAK_LOG LOG
-// #define CORO_DEBUG_LIFECYCLE LOG
-
-#include <coroutine>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 
 #include "assert_def.h"
 #include "coro.hpp"
+#include "log.h"
+#include "registration_lifetime.hpp"
+#include "test_helpers.hpp"
 #include "utils.hpp"
 
 using namespace coro;
@@ -104,9 +103,9 @@ struct paused_notification_mutex {
     mutex_.unlock();
     if (state_->armed_.exchange(false, std::memory_order_acq_rel)) {
       state_->notifier_dequeued_.store(true, std::memory_order_release);
-      while (!state_->release_notifier_.load(std::memory_order_acquire)) {
-        std::this_thread::yield();
-      }
+      ASSERT(test_helpers::wait_until_sync([this] {
+        return state_->release_notifier_.load(std::memory_order_acquire);
+      }));
     }
   }
 };
@@ -122,9 +121,9 @@ void test_unlock_failure_during_notification_handoff() {
     notifier = std::thread([&] {
       cv.notify_one();
     });
-    while (!state.notifier_dequeued_.load(std::memory_order_acquire)) {
-      std::this_thread::yield();
-    }
+    ASSERT(test_helpers::wait_until_sync([&] {
+      return state.notifier_dequeued_.load(std::memory_order_acquire);
+    }));
   };
   bool caught = false;
   {
@@ -186,16 +185,6 @@ void test_unlock_failure_preserves_other_waiters() {
 }
 #endif
 
-struct ready_awaitable {
-  bool await_ready() noexcept {
-    return true;
-  }
-
-  void await_suspend(std::coroutine_handle<>) noexcept {}
-
-  void await_resume() noexcept {}
-};
-
 struct notify_on_unlock_mutex {
   coro::condition_variable* cv{};
   bool unlocked{};
@@ -204,55 +193,20 @@ struct notify_on_unlock_mutex {
     unlocked = true;
     cv->notify_one();
   }
-
-  ready_awaitable lock() noexcept {
-    return {};
-  }
 };
 
-struct internal_unlock_state {
-  std::unique_ptr<async<void>> owner;
-  std::function<void()> notify;
-  int unlock_count = 0;
-  int trigger_unlock = 0;
-  bool mutex_destroyed = false;
-  bool completed = false;
-};
-
-static internal_unlock_state* current_internal_unlock_state;
-
-struct observed_internal_mutex {
-  std::mutex mutex_;
-  internal_unlock_state* state_ = current_internal_unlock_state;
-
-  ~observed_internal_mutex() {
-    state_->mutex_destroyed = true;
-  }
-  void lock() {
-    mutex_.lock();
-  }
-  void unlock() {
-    auto* state = state_;
-    mutex_.unlock();
-    if (++state->unlock_count == state->trigger_unlock) {
-      state->owner.reset();
-      state->notify();
-      // The unlock implementation is still using its mutex object until it returns.
-      ASSERT(!state->mutex_destroyed);
-    }
-  }
-};
-
-async<void> wait_for_internal_unlock(internal_unlock_state& state, bool notify_all) {
-  condition_variable_t<observed_internal_mutex> cv;
+async<void> cv_registration_lifetime(registration_lifetime_state& state, bool notify_all, int trigger_unlock) {
+  condition_variable_t<registration_lifetime_mutex> cv;
   dummy_mutex user_mutex;
-  state.notify = [&cv, notify_all] {
+  state.trigger_unlock = trigger_unlock;
+  state.release = [&cv, notify_all] {
     if (notify_all) {
       cv.notify_all();
     } else {
       cv.notify_one();
     }
   };
+  state.armed = true;
   user_mutex.lock();
   co_await cv.wait(user_mutex);
   state.completed = true;
@@ -261,19 +215,9 @@ async<void> wait_for_internal_unlock(internal_unlock_state& state, bool notify_a
 void test_notification_from_internal_unlock() {
   for (bool notify_all : {false, true}) {
     for (int trigger_unlock : {1, 2}) {
-      internal_unlock_state state;
-      state.trigger_unlock = trigger_unlock;
-      current_internal_unlock_state = &state;
-      state.owner = std::make_unique<async<void>>(wait_for_internal_unlock(state, notify_all));
-      state.owner->current_coro_handle_.resume();
-      if (!state.completed) {
-        state.notify();
-      }
-      ASSERT(state.completed);
-      ASSERT(state.mutex_destroyed);
-      ASSERT(!state.owner);
-      current_internal_unlock_state = nullptr;
-      check_coro_leak();
+      check_registration_lifetime([notify_all, trigger_unlock](registration_lifetime_state& state) {
+        return cv_registration_lifetime(state, notify_all, trigger_unlock);
+      });
     }
   }
 }
@@ -306,35 +250,27 @@ async<void> cv_basic_test() {
   coro::mutex mtx;
   coro::condition_variable cv;
   bool ready = false;
+  event_st waiter_entered;
 
-  auto waiter = [&mtx, &cv, &ready]() -> async<void> {
-    LOG("Waiter: acquiring lock");
-    co_await mtx.lock();
-    LOG("Waiter: acquired lock, waiting for condition");
-
-    while (!ready) {
-      co_await cv.wait(mtx);
-      co_await mtx.lock();  // Re-acquire lock after wait
-      LOG("Waiter: woke up, ready=%d", ready);
+  auto waiter = [](coro::mutex& m, coro::condition_variable& c, bool& r, event_st& entered) -> async<void> {
+    co_await m.lock();
+    entered.set();
+    while (!r) {
+      co_await c.wait(m);
+      co_await m.lock();
     }
-
-    LOG("Waiter: condition met, releasing lock");
-    mtx.unlock();
+    m.unlock();
   };
 
-  auto notifier = [&mtx, &cv, &ready]() -> async<void> {
-    co_await sleep(50ms);
-    LOG("Notifier: acquiring lock");
-    co_await mtx.lock();
-    LOG("Notifier: setting ready=true");
-    ready = true;
-    LOG("Notifier: releasing lock");
-    mtx.unlock();
-    LOG("Notifier: notifying one");
-    cv.notify_one();
+  auto notifier = [](coro::mutex& m, coro::condition_variable& c, bool& r, event_st& entered) -> async<void> {
+    co_await entered;
+    co_await m.lock();
+    r = true;
+    m.unlock();
+    c.notify_one();
   };
 
-  co_await when_all(waiter(), notifier());
+  co_await when_all(waiter(mtx, cv, ready, waiter_entered), notifier(mtx, cv, ready, waiter_entered));
   ASSERT(ready);
   LOG("Basic test passed: OK");
 }
@@ -359,146 +295,125 @@ async<void> cv_notify_all_test() {
   coro::condition_variable cv;
   int ready_count = 0;
   int waiter_count = 0;
+  event_st all_waiting;
 
-  auto waiter = [&mtx, &cv, &ready_count, &waiter_count](int id) -> async<void> {
-    LOG("Waiter %d: acquiring lock", id);
-    co_await mtx.lock();
-    waiter_count++;
-    LOG("Waiter %d: waiting for condition", id);
-
-    co_await cv.wait(mtx);
-    co_await mtx.lock();  // Re-acquire lock after wait
-
-    LOG("Waiter %d: woke up", id);
-    ready_count++;
-    mtx.unlock();
-    LOG("Waiter %d: done", id);
-  };
-
-  auto notifier = [&mtx, &cv, &waiter_count]() -> async<void> {
-    // Wait for all waiters to be ready
-    while (true) {
-      co_await mtx.lock();
-      if (waiter_count >= 3) {
-        mtx.unlock();
-        break;
-      }
-      mtx.unlock();
-      co_await sleep(10ms);
+  auto waiter = [](coro::mutex& m, coro::condition_variable& c, int& ready, int& waiting, event_st& all_ready) -> async<void> {
+    co_await m.lock();
+    if (++waiting == 3) {
+      all_ready.set();
     }
-
-    co_await sleep(50ms);
-    LOG("Notifier: notifying all");
-    cv.notify_all();
+    co_await c.wait(m);
+    co_await m.lock();
+    ready++;
+    m.unlock();
   };
 
-  co_await when_all(waiter(1), waiter(2), waiter(3), notifier());
+  auto notifier = [](coro::mutex& m, coro::condition_variable& c, event_st& all_ready) -> async<void> {
+    co_await all_ready;
+    // Acquiring the lock guarantees all 3 waiters have entered cv.wait() and released m.
+    co_await m.lock();
+    m.unlock();
+    c.notify_all();
+  };
+
+  co_await when_all(waiter(mtx, cv, ready_count, waiter_count, all_waiting), waiter(mtx, cv, ready_count, waiter_count, all_waiting),
+                    waiter(mtx, cv, ready_count, waiter_count, all_waiting), notifier(mtx, cv, all_waiting));
   ASSERT(ready_count == 3);
   LOG("Notify all test passed: OK");
 }
 
-// Test producer-consumer pattern
+// Test producer-consumer pattern (no shared-flag race or detached UAF)
 async<void> cv_producer_consumer_test() {
   coro::mutex mtx;
   coro::condition_variable cv;
   std::vector<int> queue;
-  const int max_size = 5;
-  bool done = false;
+  constexpr size_t max_size = 2;
+  int remaining_producers = 2;
 
-  auto producer = [&mtx, &cv, &queue, &done](int id) -> async<void> {
+  auto producer = [](coro::mutex& m, coro::condition_variable& c, std::vector<int>& q, int& active, int id) -> async<void> {
     for (int i = 0; i < 3; i++) {
-      co_await mtx.lock();
-
-      // Wait until queue has space
-      while (queue.size() >= max_size) {
-        LOG("Producer %d: queue full, waiting", id);
-        co_await cv.wait(mtx);
-        co_await mtx.lock();
+      co_await m.lock();
+      while (q.size() >= max_size) {
+        co_await c.wait(m);
+        co_await m.lock();
       }
-
-      int value = id * 10 + i;
-      queue.push_back(value);
-      LOG("Producer %d: produced %d, queue size: %zu", id, value, queue.size());
-      mtx.unlock();
-      cv.notify_all();  // Notify consumers and other producers
-
-      co_await sleep(10ms);
+      q.push_back(id * 10 + i);
+      m.unlock();
+      c.notify_all();
+      co_await sleep(0ms);
     }
 
-    co_await mtx.lock();
-    done = true;
-    mtx.unlock();
-    cv.notify_all();
-    LOG("Producer %d: finished", id);
+    co_await m.lock();
+    --active;
+    m.unlock();
+    c.notify_all();
   };
 
-  auto consumer = [&mtx, &cv, &queue, &done](int id) -> async<int> {
+  auto consumer = [](coro::mutex& m, coro::condition_variable& c, std::vector<int>& q, int& active) -> async<int> {
     int consumed = 0;
     while (true) {
-      co_await mtx.lock();
-
-      // Wait until queue has data or done
-      while (queue.empty() && !done) {
-        LOG("Consumer %d: queue empty, waiting", id);
-        co_await cv.wait(mtx);
-        co_await mtx.lock();
+      co_await m.lock();
+      while (q.empty() && active > 0) {
+        co_await c.wait(m);
+        co_await m.lock();
       }
 
-      if (!queue.empty()) {
-        int value = queue.front();
-        queue.erase(queue.begin());
+      if (!q.empty()) {
+        q.erase(q.begin());
         consumed++;
-        LOG("Consumer %d: consumed %d, queue size: %zu", id, value, queue.size());
-        mtx.unlock();
-        cv.notify_all();  // Notify producers and other consumers
-        co_await sleep(15ms);
+        m.unlock();
+        c.notify_all();
+        co_await sleep(0ms);
       } else {
-        mtx.unlock();
+        m.unlock();
         break;
       }
     }
-    LOG("Consumer %d: finished, consumed %d items", id, consumed);
     co_return consumed;
   };
 
-  co_await spawn_local(producer(1));
-  co_await spawn_local(producer(2));
+  auto [total1, total2] = co_await when_all(producer(mtx, cv, queue, remaining_producers, 1), producer(mtx, cv, queue, remaining_producers, 2),
+                                            consumer(mtx, cv, queue, remaining_producers), consumer(mtx, cv, queue, remaining_producers));
 
-  auto c1 = consumer(1);
-  auto c2 = consumer(2);
-
-  auto [total1, total2] = co_await when_all(std::move(c1), std::move(c2));
-
-  ASSERT(total1 + total2 == 6);  // 2 producers * 3 items each
+  ASSERT(remaining_producers == 0);
+  ASSERT(total1 + total2 == 6);
   ASSERT(queue.empty());
   LOG("Producer-consumer test passed: OK (consumed: %d + %d = %d)", total1, total2, total1 + total2);
 }
 
-// Test multiple waiters with notify_one
+// Test multiple waiters woken one by one with notify_one
 async<void> cv_multiple_waiters_test() {
   coro::mutex mtx;
   coro::condition_variable cv;
+  int waiting_count = 0;
   int wakeup_count = 0;
+  event_st all_waiting;
 
-  auto waiter = [&mtx, &cv, &wakeup_count](int id) -> async<void> {
-    co_await mtx.lock();
-    LOG("Waiter %d: waiting", id);
-    co_await cv.wait(mtx);
-    co_await mtx.lock();
-    wakeup_count++;
-    LOG("Waiter %d: woke up, wakeup_count=%d", id, wakeup_count);
-    mtx.unlock();
+  auto waiter = [](coro::mutex& m, coro::condition_variable& c, int& waiting, int& woken, event_st& all_ready) -> async<void> {
+    co_await m.lock();
+    if (++waiting == 3) {
+      all_ready.set();
+    }
+    co_await c.wait(m);
+    co_await m.lock();
+    woken++;
+    m.unlock();
   };
 
-  auto notifier = [&cv]() -> async<void> {
+  auto notifier = [](coro::mutex& m, coro::condition_variable& c, int& woken, event_st& all_ready) -> async<void> {
+    co_await all_ready;
+    co_await m.lock();
+    m.unlock();
     for (int i = 0; i < 3; i++) {
-      co_await sleep(50ms);
-      LOG("Notifier: notify_one #%d", i + 1);
-      cv.notify_one();
+      c.notify_one();
+      co_await test_helpers::wait_until([&] {
+        return woken == i + 1;
+      });
     }
   };
 
-  co_await when_all(waiter(1), waiter(2), waiter(3), notifier());
+  co_await when_all(waiter(mtx, cv, waiting_count, wakeup_count, all_waiting), waiter(mtx, cv, waiting_count, wakeup_count, all_waiting),
+                    waiter(mtx, cv, waiting_count, wakeup_count, all_waiting), notifier(mtx, cv, wakeup_count, all_waiting));
   ASSERT(wakeup_count == 3);
   LOG("Multiple waiters test passed: OK");
 }
@@ -509,41 +424,43 @@ async<void> cv_spurious_wakeup_test() {
   coro::condition_variable cv;
   int counter = 0;
   bool ready = false;
+  event_st waiter_entered_1;
+  event_st waiter_entered_2;
 
-  auto waiter = [&mtx, &cv, &ready, &counter]() -> async<void> {
-    co_await mtx.lock();
-    LOG("Waiter: waiting for ready");
-
-    // Standard pattern: wait in a loop with condition check
-    while (!ready) {
-      counter++;
-      co_await cv.wait(mtx);
-      co_await mtx.lock();
-      LOG("Waiter: woke up, ready=%d, counter=%d", ready, counter);
+  auto waiter = [](coro::mutex& m, coro::condition_variable& c, bool& r, int& cnt, event_st& e1, event_st& e2) -> async<void> {
+    co_await m.lock();
+    while (!r) {
+      ++cnt;
+      if (cnt == 1) {
+        e1.set();
+      } else if (cnt == 2) {
+        e2.set();
+      }
+      co_await c.wait(m);
+      co_await m.lock();
     }
-
-    LOG("Waiter: condition met");
-    mtx.unlock();
+    m.unlock();
   };
 
-  auto notifier = [&mtx, &cv, &ready]() -> async<void> {
-    // First notify without setting ready (spurious wakeup simulation)
-    co_await sleep(30ms);
-    LOG("Notifier: first notify (without setting ready)");
-    cv.notify_one();
+  auto notifier = [](coro::mutex& m, coro::condition_variable& c, bool& r, event_st& e1, event_st& e2) -> async<void> {
+    co_await e1;
+    // Lock/unlock ensures waiter has released m inside cv.wait().
+    co_await m.lock();
+    m.unlock();
+    c.notify_one();
 
-    // Then notify with ready set
-    co_await sleep(50ms);
-    co_await mtx.lock();
-    ready = true;
-    mtx.unlock();
-    LOG("Notifier: second notify (with ready=true)");
-    cv.notify_one();
+    // Wait until the waiter re-enters the loop for the second wait.
+    co_await e2;
+    co_await m.lock();
+    r = true;
+    m.unlock();
+    c.notify_one();
   };
 
-  co_await when_all(waiter(), notifier());
+  co_await when_all(waiter(mtx, cv, ready, counter, waiter_entered_1, waiter_entered_2),
+                    notifier(mtx, cv, ready, waiter_entered_1, waiter_entered_2));
   ASSERT(ready);
-  ASSERT(counter >= 2);  // Should wake up at least twice
+  ASSERT(counter == 2);
   LOG("Spurious wakeup test passed: OK (counter=%d)", counter);
 }
 
@@ -552,40 +469,42 @@ async<void> cv_wait_with_predicate_test() {
   coro::mutex mtx;
   coro::condition_variable cv;
   bool ready = false;
+  int predicate_checks = 0;
+  event_st checked_once;
+  event_st checked_twice;
 
-  auto waiter = [&mtx, &cv, &ready]() -> async<void> {
-    LOG("Waiter: acquiring lock");
-    co_await mtx.lock();
-    LOG("Waiter: waiting with predicate");
-
-    // Simplified syntax - no manual loop needed
-    co_await cv.wait(mtx, [&] {
-      return ready;
+  auto waiter = [](coro::mutex& m, coro::condition_variable& c, bool& r, int& checks, event_st& e1, event_st& e2) -> async<void> {
+    co_await m.lock();
+    co_await c.wait(m, [&] {
+      ++checks;
+      if (checks == 1) {
+        e1.set();
+      } else if (checks == 2) {
+        e2.set();
+      }
+      return r;
     });
-
-    LOG("Waiter: predicate is true, lock is held");
-    ASSERT(ready);
-    mtx.unlock();
+    ASSERT(r);
+    ASSERT(m.is_locked());
+    m.unlock();
   };
 
-  auto notifier = [&mtx, &cv, &ready]() -> async<void> {
-    // First notify without setting ready (should not wake up waiter)
-    co_await sleep(30ms);
-    LOG("Notifier: first notify (without setting ready)");
-    cv.notify_one();
+  auto notifier = [](coro::mutex& m, coro::condition_variable& c, bool& r, event_st& e1, event_st& e2) -> async<void> {
+    co_await e1;
+    co_await m.lock();
+    m.unlock();
+    c.notify_one();
 
-    // Then notify with ready set
-    co_await sleep(50ms);
-    co_await mtx.lock();
-    ready = true;
-    LOG("Notifier: setting ready=true");
-    mtx.unlock();
-    LOG("Notifier: notifying with ready=true");
-    cv.notify_one();
+    co_await e2;
+    co_await m.lock();
+    r = true;
+    m.unlock();
+    c.notify_one();
   };
 
-  co_await when_all(waiter(), notifier());
+  co_await when_all(waiter(mtx, cv, ready, predicate_checks, checked_once, checked_twice), notifier(mtx, cv, ready, checked_once, checked_twice));
   ASSERT(ready);
+  ASSERT(predicate_checks == 3);
   LOG("Wait with predicate test passed: OK");
 }
 
@@ -594,81 +513,43 @@ async<void> cv_wait_predicate_complex_test() {
   coro::mutex mtx;
   coro::condition_variable cv;
   int counter = 0;
-  const int target = 5;
+  constexpr int target = 5;
 
-  auto incrementer = [&mtx, &cv, &counter](int id) -> async<void> {
+  auto incrementer = [](coro::mutex& m, coro::condition_variable& c, int& cnt) -> async<void> {
     for (int i = 0; i < 2; i++) {
-      co_await sleep(20ms * id);
-      co_await mtx.lock();
-      counter++;
-      LOG("Incrementer %d: counter=%d", id, counter);
-      mtx.unlock();
-      cv.notify_all();
+      co_await sleep(0ms);
+      co_await m.lock();
+      cnt++;
+      m.unlock();
+      c.notify_all();
     }
   };
 
-  auto waiter = [&mtx, &cv, &counter]() -> async<void> {
-    co_await mtx.lock();
-    LOG("Waiter: waiting for counter >= %d", target);
-
-    // Wait with complex predicate
-    co_await cv.wait(mtx, [&] {
-      LOG("Waiter: checking predicate, counter=%d", counter);
-      return counter >= target;
+  auto waiter = [](coro::mutex& m, coro::condition_variable& c, int& cnt) -> async<void> {
+    co_await m.lock();
+    co_await c.wait(m, [&] {
+      return cnt >= target;
     });
-
-    LOG("Waiter: condition met, counter=%d", counter);
-    ASSERT(counter >= target);
-    mtx.unlock();
+    ASSERT(cnt >= target);
+    m.unlock();
   };
 
-  co_await when_all(incrementer(1), incrementer(2), incrementer(3), waiter());
-  ASSERT(counter >= target);
+  co_await when_all(incrementer(mtx, cv, counter), incrementer(mtx, cv, counter), incrementer(mtx, cv, counter), waiter(mtx, cv, counter));
+  ASSERT(counter == 6);
   LOG("Wait with complex predicate test passed: OK (counter=%d)", counter);
 }
 
 async<void> run_all_tests() {
   co_await cv_reused_waiter_test<condition_variable_mt>();
   co_await cv_reused_waiter_test<condition_variable_st>();
-  {
-    co_await cv_basic_test();
-    LOG("Basic test completed\n");
-  }
-
-  {
-    co_await cv_notify_during_unlock_test();
-    LOG("Notify during unlock test completed\n");
-  }
-
-  {
-    co_await cv_notify_all_test();
-    LOG("Notify all test completed\n");
-  }
-
-  {
-    co_await cv_multiple_waiters_test();
-    LOG("Multiple waiters test completed\n");
-  }
-
-  {
-    co_await cv_spurious_wakeup_test();
-    LOG("Spurious wakeup test completed\n");
-  }
-
-  {
-    co_await cv_wait_with_predicate_test();
-    LOG("Wait with predicate test completed\n");
-  }
-
-  {
-    co_await cv_wait_predicate_complex_test();
-    LOG("Wait with complex predicate test completed\n");
-  }
-
-  {
-    co_await cv_producer_consumer_test();
-    LOG("Producer-consumer test completed\n");
-  }
+  co_await cv_basic_test();
+  co_await cv_notify_during_unlock_test();
+  co_await cv_notify_all_test();
+  co_await cv_multiple_waiters_test();
+  co_await cv_spurious_wakeup_test();
+  co_await cv_wait_with_predicate_test();
+  co_await cv_wait_predicate_complex_test();
+  co_await cv_producer_consumer_test();
 }
 
 int main() {
@@ -685,7 +566,6 @@ int main() {
   run_all_tests().detach(executor, [&] {
     executor.stop();
   });
-  LOG("loop...");
   executor.run_loop();
   check_coro_leak();
   return 0;
