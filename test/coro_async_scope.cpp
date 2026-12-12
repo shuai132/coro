@@ -152,10 +152,11 @@ void test_scope_with_stopped_executor() {
 }
 
 void test_scope_multi_thread() {
+  std::atomic<int> counter{0};
+
   test_helpers::executor_thread t1;
   test_helpers::executor_thread t2;
 
-  std::atomic<int> counter{0};
   auto driver = [](executor& e1, executor& e2, std::atomic<int>& cnt) -> async<void> {
     async_scope_mt scope;
     for (int i = 0; i < 20; ++i) {

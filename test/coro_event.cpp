@@ -187,12 +187,13 @@ async<void> event_many_waiters_test() {
 
 void event_multi_thread_test() {
   LOG("=== Multi-Threaded Event Test ===");
-  test_helpers::executor_thread t1;
-  test_helpers::executor_thread t2;
-
   coro::event evt;
   std::atomic<int> entered{0};
   std::atomic<int> completed{0};
+  std::atomic<int> finished{0};
+
+  test_helpers::executor_thread t1;
+  test_helpers::executor_thread t2;
 
   auto waiter = [](coro::event& e, executor& exec, std::atomic<int>& reg, std::atomic<int>& done) -> async<void> {
     exec.post([&reg] {
@@ -205,7 +206,7 @@ void event_multi_thread_test() {
   for (int i = 0; i < 6; ++i) {
     auto& target = (i % 2 == 0) ? t1.exec : t2.exec;
     waiter(evt, target, entered, completed).detach(target, [&] {
-      if (completed.load(std::memory_order_acquire) == 6) {
+      if (finished.fetch_add(1, std::memory_order_acq_rel) + 1 == 6) {
         t1.stop();
         t2.stop();
       }
@@ -220,6 +221,7 @@ void event_multi_thread_test() {
   evt.set();
   t1.join();
   t2.join();
+  ASSERT(finished.load(std::memory_order_acquire) == 6);
   ASSERT(completed.load(std::memory_order_acquire) == 6);
   LOG("Multi-threaded event test: OK");
 }

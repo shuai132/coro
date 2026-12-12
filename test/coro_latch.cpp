@@ -106,12 +106,12 @@ async<void> latch_arrive_and_wait_test() {
 
 void latch_multi_thread_test() {
   LOG("=== Multi-Threaded Latch Test ===");
-  test_helpers::executor_thread t1;
-  test_helpers::executor_thread t2;
-
   coro::latch ltc(4);
   std::atomic<int> completed{0};
   std::atomic<int> finished{0};
+
+  test_helpers::executor_thread t1;
+  test_helpers::executor_thread t2;
 
   auto worker = [](coro::latch& l, std::atomic<int>& done) -> async<void> {
     co_await l.arrive_and_wait();
