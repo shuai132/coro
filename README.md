@@ -907,36 +907,25 @@ If copying a broadcast value throws, all receivers remain queued and no value is
 A wait group, similar to Go's `sync.WaitGroup`, for coordinating multiple coroutines.
 
 ```cpp
+#include "coro/time.hpp"
 #include "coro/wait_group.hpp"
 
-async<void> worker_task(coro::wait_group& wg, std::string name, int work_ms) {
-    // Do some work
-    co_await sleep(work_ms * 1ms);
-    std::cout << name << " completed\n";
-
-    // Signal completion
-    wg.done();  // or wg.add(-1);
+coro::async<void> worker_task(coro::wait_group& wg, int work_ms) {
+    co_await coro::sleep(std::chrono::milliseconds(work_ms));
+    wg.done();
 }
 
-async<void> example() {
+coro::async<void> example() {
     coro::wait_group wg;
-
-    // Add 2 operations to wait for
-    wg.add(2);
-
-    // Launch worker coroutines
-    spawn(executor, worker_task(wg, "Worker1", 100));
-    spawn(executor, worker_task(wg, "Worker2", 150));
-
-    // Wait for all operations to complete
-    co_await wg.wait();
-    // Or use direct co_await: co_await wg;
-
-    // Check current count
-    int count = wg.get_count();
+    auto* exec = co_await coro::current_executor();
+    wg.add(2);  // Register both tasks before starting either one.
+    coro::spawn(*exec, worker_task(wg, 100));
+    coro::spawn(*exec, worker_task(wg, 150));
+    co_await wg.wait();  // Equivalent to co_await wg
 }
 ```
 
+`wg.get_count()` returns a snapshot of the remaining count. Use `wg.done()` or `wg.add(-1)` to signal completion.
 The counter must never become negative. Destroying a wait group with outstanding work or waiters is invalid.
 
 ### latch
@@ -945,27 +934,20 @@ A countdown latch that allows coroutines to wait until a set number of operation
 
 ```cpp
 #include "coro/latch.hpp"
+#include "coro/when.hpp"
 
-async<void> example() {
-    // Create a latch with count 3
-    coro::latch latch(3);
+coro::async<void> participant(coro::latch& ready) {
+    co_await ready.arrive_and_wait();  // Count down once and wait for the other participant.
+}
 
-    // In some other coroutines, count down:
-    // latch.count_down(); // Called 3 times by different coroutines
-
-    // Wait for the latch to reach zero
-    co_await latch.wait();
-    // Or use direct co_await: co_await latch;
-
-    // Alternative: count down and wait in one operation
-    // co_await latch.arrive_and_wait();
-
-    // Check current count
-    int current_count = latch.get_count();
+coro::async<void> example() {
+    coro::latch ready(2);
+    co_await coro::when_all(participant(ready), participant(ready));
 }
 ```
 
-The initial count must be non-negative, and `count_down(n)` must not reduce the count below zero.
+Workers can also call `count_down()` while another coroutine uses `co_await ready.wait()` to wait for zero.
+`ready.get_count()` returns the remaining count. The initial count must be non-negative, and `count_down(n)` must not reduce the count below zero.
 
 ### event
 
@@ -973,30 +955,26 @@ An event synchronization primitive that allows one or more coroutines to wait un
 
 ```cpp
 #include "coro/event.hpp"
+#include "coro/when.hpp"
 
-coro::event evt;
-
-async<void> waiter() {
-    // Wait for the event to be set
-    co_await evt.wait();
-    // Or use direct co_await: co_await evt;
+coro::async<void> waiter(coro::event& ready) {
+    co_await ready.wait();
 }
 
-async<void> setter() {
-    // Set the event, waking up all waiters
-    evt.set();
-
-    // Clear the event (future waits will block until set() is called again)
-    // evt.clear();
-
-    // Check if the event is set (non-blocking)
-    bool is_set = evt.is_set();
+coro::async<void> setter(coro::event& ready) {
+    ready.set();
     co_return;
+}
+
+coro::async<void> example() {
+    coro::event ready;
+    co_await coro::when_all(waiter(ready), setter(ready));
+    ready.clear();  // Future waiters block until the next set().
 }
 ```
 
 `event` is a manual-reset event: `set()` and `clear()` are idempotent state changes. `set()` releases all current waiters
-and lets future waiters pass until `clear()` is called.
+and lets future waiters pass until `clear()` is called. Use `ready.is_set()` to check the current state without waiting.
 For suspended waiters associated with an executor, `set()` queues their continuation on that executor. A waiter without an executor resumes directly on the calling thread.
 
 ## Cooperative Stop and Cleanup

@@ -10,7 +10,7 @@ async<void> wait_for_signal(event& ready) {
 }
 
 async<void> signal(event& ready) {
-  ready.set();  // 唤醒所有等待者，保持置位直到 reset()。
+  ready.set();  // 唤醒所有等待者，保持置位直到 clear()。
   co_return;
 }
 

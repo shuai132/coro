@@ -874,36 +874,25 @@ int main() {
 等待组，类似于 Go 的 `sync.WaitGroup`，用于协调多个协程。
 
 ```cpp
+#include "coro/time.hpp"
 #include "coro/wait_group.hpp"
 
-async<void> worker_task(coro::wait_group& wg, std::string name, int work_ms) {
-    // 执行一些工作
-    co_await sleep(work_ms * 1ms);
-    std::cout << name << " completed\n";
-
-    // 信号完成
-    wg.done();  // 或 wg.add(-1);
+coro::async<void> worker_task(coro::wait_group& wg, int work_ms) {
+    co_await coro::sleep(std::chrono::milliseconds(work_ms));
+    wg.done();
 }
 
-async<void> example() {
+coro::async<void> example() {
     coro::wait_group wg;
-
-    // 添加 2 个需要等待的操作
-    wg.add(2);
-
-    // 启动工作协程
-    spawn(executor, worker_task(wg, "Worker1", 100));
-    spawn(executor, worker_task(wg, "Worker2", 150));
-
-    // 等待所有操作完成
-    co_await wg.wait();
-    // 或直接使用 co_await: co_await wg;
-
-    // 检查当前计数
-    int count = wg.get_count();
+    auto* exec = co_await coro::current_executor();
+    wg.add(2);  // 先登记两个任务，再启动它们。
+    coro::spawn(*exec, worker_task(wg, 100));
+    coro::spawn(*exec, worker_task(wg, 150));
+    co_await wg.wait();  // 也可直接写 co_await wg
 }
 ```
 
+`wg.get_count()` 返回当前计数的快照。任务完成时可调用 `wg.done()` 或 `wg.add(-1)`。
 计数不能变成负数。还有未完成工作或等待协程时销毁 wait_group 是无效用法。
 
 ### latch
@@ -912,27 +901,20 @@ async<void> example() {
 
 ```cpp
 #include "coro/latch.hpp"
+#include "coro/when.hpp"
 
-async<void> example() {
-    // 创建计数为 3 的门闩
-    coro::latch latch(3);
+coro::async<void> participant(coro::latch& ready) {
+    co_await ready.arrive_and_wait();  // 计数减一，等所有参与者到齐。
+}
 
-    // 在其他协程中，进行计数递减：
-    // latch.count_down(); // 由不同协程调用 3 次
-
-    // 等待门闩计数到达零
-    co_await latch.wait();
-    // 或直接使用 co_await: co_await latch;
-
-    // 另一种方式：计数递减并等待一次性完成
-    // co_await latch.arrive_and_wait();
-
-    // 检查当前计数
-    int current_count = latch.get_count();
+coro::async<void> example() {
+    coro::latch ready(2);
+    co_await coro::when_all(participant(ready), participant(ready));
 }
 ```
 
-初始计数必须非负，`count_down(n)` 不能把计数减到 0 以下。
+也可以由工作协程调用 `count_down()`，另一个协程调用 `co_await ready.wait()` 等待计数归零。
+`ready.get_count()` 返回剩余计数。初始计数必须非负，`count_down(n)` 不能把计数减到 0 以下。
 
 ### event
 
@@ -940,30 +922,26 @@ async<void> example() {
 
 ```cpp
 #include "coro/event.hpp"
+#include "coro/when.hpp"
 
-coro::event evt;
-
-async<void> waiter() {
-    // 等待事件被设置
-    co_await evt.wait();
-    // 或直接使用 co_await: co_await evt;
+coro::async<void> waiter(coro::event& ready) {
+    co_await ready.wait();
 }
 
-async<void> setter() {
-    // 设置事件，唤醒所有等待者
-    evt.set();
-
-    // 清除事件（未来的等待将阻塞，直到再次调用 set()）
-    // evt.clear();
-
-    // 检查事件是否已设置（非阻塞）
-    bool is_set = evt.is_set();
+coro::async<void> setter(coro::event& ready) {
+    ready.set();
     co_return;
+}
+
+coro::async<void> example() {
+    coro::event ready;
+    co_await coro::when_all(waiter(ready), setter(ready));
+    ready.clear();  // 后续等待者会等到下一次 set()。
 }
 ```
 
 `event` 是 manual-reset event：`set()` 和 `clear()` 都是幂等的状态切换。`set()` 会释放所有当前等待者，
-并让后续等待者直接通过，直到调用 `clear()`。
+并让后续等待者直接通过，直到调用 `clear()`。可用 `ready.is_set()` 查询当前状态，无需等待。
 对于绑定了执行器的已挂起等待者，`set()` 将后续执行加入对应执行器的队列。没有执行器的等待者则直接在调用线程恢复。
 
 ## 协作式停止与收尾
