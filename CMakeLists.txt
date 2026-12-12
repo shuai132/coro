@@ -158,6 +158,12 @@ if (CORO_BUILD_TEST AND NOT CORO_SINGLE_THREAD)
     # test task
     set(TARGET_NAME ${PROJECT_NAME}_task)
     _coro_add_unit_test(${TARGET_NAME} test/coro_task.cpp)
+    if (NOT CORO_DISABLE_EXCEPTION)
+        foreach (mode post timer)
+            add_test(NAME ${TARGET_NAME}_throwing_notify_${mode} COMMAND ${TARGET_NAME} --throwing-notify-${mode})
+            set_tests_properties(${TARGET_NAME}_throwing_notify_${mode} PROPERTIES TIMEOUT 10 LABELS unit)
+        endforeach ()
+    endif ()
 
     # test task verbose
     set(TARGET_NAME ${PROJECT_NAME}_task_verbose)

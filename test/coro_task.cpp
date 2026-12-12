@@ -9,6 +9,8 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdlib>
+#include <cstring>
+#include <exception>
 #include <functional>
 #include <future>
 #include <limits>
@@ -1312,6 +1314,55 @@ void test_large_delayed_post_loop() {
   ASSERT(!max_called.load(std::memory_order_acquire));
 }
 
+void test_notification_observes_submission() {
+  struct inspecting_executor : executor_loop {
+    bool saw_post_ = false;
+    bool saw_timer_ = false;
+
+    void notify_waiters(bool stopping) override {
+      if (!stopping) {
+        saw_post_ = !task_queue_.empty();
+        saw_timer_ = !delayed_task_queue_.empty();
+      }
+      executor_loop::notify_waiters(stopping);
+    }
+  };
+
+  inspecting_executor exec;
+  exec.post([] {});
+  ASSERT(exec.saw_post_ && !exec.saw_timer_);
+  ASSERT(exec.poll_one() == 1);
+  exec.post_delayed_ns([] {}, 0);
+  ASSERT(!exec.saw_post_ && exec.saw_timer_);
+  ASSERT(exec.poll_one() == 1);
+}
+
+#ifndef CORO_DISABLE_EXCEPTION
+// Run separately so a missing termination boundary fails without stopping the main suite.
+int test_throwing_notification(bool timer) {
+  struct throwing_executor : executor_poll {
+    void notify_waiters(bool stopping) override {
+      ASSERT(!stopping && task_queue_.size() + delayed_task_queue_.size() == 1);
+      std::set_terminate([] {
+        std::_Exit(std::current_exception() ? 0 : 1);
+      });
+      throw std::runtime_error("notification failed");
+    }
+  };
+  try {
+    throwing_executor exec;
+    if (timer) {
+      exec.post_delayed_ns([] {}, 0);
+    } else {
+      exec.post([] {});
+    }
+  } catch (...) {
+    return 1;  // A committed callback must never look rejected.
+  }
+  return 1;
+}
+#endif
+
 struct counting_notify_executor : executor_loop {
   std::atomic<int> notify_count{0};
 
@@ -1370,7 +1421,14 @@ void test_loop_waits_when_empty(bool timed) {
   worker.join();
 }
 
-int main() {
+int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
+#ifndef CORO_DISABLE_EXCEPTION
+  if (argc == 2) {
+    const bool timer = std::strcmp(argv[1], "--throwing-notify-timer") == 0;
+    ASSERT(timer || std::strcmp(argv[1], "--throwing-notify-post") == 0);
+    return test_throwing_notification(timer);
+  }
+#endif
   test_loop_waits_when_empty(false);
   test_loop_waits_when_empty(true);
   test_loop_keeps_fixed_thread();
@@ -1395,6 +1453,7 @@ int main() {
       test_queued_callback_reenters_executor<executor_loop>(kind, reenter_on_copy);
     }
   }
+  test_notification_observes_submission();
 #ifndef CORO_DISABLE_EXCEPTION
   test_alloc_hook_scope();
   test_repeated_post_reuses_callback_storage();

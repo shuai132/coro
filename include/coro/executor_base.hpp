@@ -4,6 +4,7 @@
 #include <chrono>
 #include <coroutine>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -75,9 +76,26 @@ class executor_base : public coro::executor {
   bool prefer_delayed_{true};  // Protected by queue_mutex_.
 
  protected:
-  // Notify before releasing queue_mutex_, so consuming the task also observes notification completion.
+  // Called under queue_mutex_ after insertion so derived loops can inspect the new queue head.
+  // Overrides must not throw.
   virtual void notify_waiters([[maybe_unused]] bool stopping) {}
 
+ private:
+  // Once accepted, a task must never look rejected to a caller that may retry it.
+  // Keep the virtual signature compatible with existing overrides.
+  void notify_after_enqueue() noexcept {
+#ifndef CORO_DISABLE_EXCEPTION
+    try {
+      notify_waiters(false);
+    } catch (...) {
+      std::terminate();
+    }
+#else
+    notify_waiters(false);
+#endif
+  }
+
+ protected:
   queued_task get_next_task() {
     std::lock_guard<std::mutex> lock(queue_mutex_);
     if (stop_.load(std::memory_order_acquire)) {
@@ -133,7 +151,7 @@ class executor_base : public coro::executor {
       return;
     }
     task_queue_.emplace(std::move(task));
-    notify_waiters(false);
+    notify_after_enqueue();
   }
 
   // Like post(), reject new timers after stop(); accepted timers keep their original deadlines.
@@ -151,7 +169,7 @@ class executor_base : public coro::executor {
     const bool notify = delayed_task_queue_.empty() || task.execute_at < delayed_task_queue_.top().execute_at;
     delayed_task_queue_.push(std::move(task));
     if (notify) {
-      notify_waiters(false);
+      notify_after_enqueue();
     }
   }
 

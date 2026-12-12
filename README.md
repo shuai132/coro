@@ -446,6 +446,10 @@ struct my_executor : coro::executor {
 `executor_base` shares the built-in executors' queue implementation and has a `protected` constructor; derived classes provide `dispatch()` and task-driving entry points.
 `dispatch()` may invoke a callback before returning and reenter its caller. Use `post()` to queue work, although another execution thread may still run the callback before `post()` returns.
 
+If `post()` throws, the executor must neither run nor retain the callback. Built-in executors call
+`notify_waiters(false)` under the queue lock after insertion. Overrides must not throw. An exception
+escaping this notification terminates the process because the queue already owns the task.
+
 ## Thread Safety Contract
 
 Prefer one fixed thread per executor, with external threads submitting work, balancing performance and ease of reasoning.
