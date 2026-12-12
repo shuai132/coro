@@ -1,4 +1,11 @@
+#pragma once
+
+#include <cstdint>
+#include <mutex>
+
+#include "assert_def.h"
 #include "coro/executor.hpp"
+#include "log.h"
 
 inline void check_coro_leak() {
 #ifdef CORO_DEBUG_PROMISE_LEAK

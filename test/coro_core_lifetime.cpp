@@ -51,6 +51,7 @@ void test_static_coroutine_lifetime() {
     ASSERT(task.current_coro_handle_.done());
     ASSERT(task.await_resume() == 42);
   }
+  // Static init/teardown runs before/after inline static reference aliases; dump() uses get_leak_state().
   debug_coro_promise::dump();
 }
 
@@ -101,20 +102,7 @@ async<void> alignment_argument([[maybe_unused]] std::align_val_t alignment) {
   co_return;
 }
 
-struct frame_parameter {
-  int* live;
-
-  explicit frame_parameter(int& count) : live(&count) {
-    ++*live;
-  }
-  frame_parameter(frame_parameter&& other) noexcept : live(std::exchange(other.live, nullptr)) {}
-  frame_parameter(const frame_parameter&) = delete;
-  ~frame_parameter() {
-    if (live) {
-      --*live;
-    }
-  }
-};
+using frame_parameter = retained_child_test::frame_owner;
 
 struct retaining_start_executor : executor_poll {
   std::function<void()> pending_;
@@ -854,14 +842,14 @@ int main() {
   test_aligned_promise();
 #endif
   ASSERT(reinterpret_cast<std::uintptr_t>(&L_O_G_NS_MUTEX::mutex()) % alignof(std::mutex) == 0);
-  ASSERT(debug_coro_promise::debug_coro_leak.empty());
+  check_coro_leak();
 
   {
     auto task = lazy_value();
     (void)task;
   }
 
-  ASSERT(debug_coro_promise::debug_coro_leak.empty());
+  check_coro_leak();
 
   int value = 0;
   {
@@ -870,7 +858,7 @@ int main() {
     ASSERT(debug_coro_promise::debug_coro_leak.size() == 1);
   }
   ASSERT(value == 0);
-  ASSERT(debug_coro_promise::debug_coro_leak.empty());
+  check_coro_leak();
 
   {
     auto task = spawn_local_without_executor(value);
@@ -879,7 +867,7 @@ int main() {
   }
 
   ASSERT(value == 42);
-  ASSERT(debug_coro_promise::debug_coro_leak.empty());
+  check_coro_leak();
 
   value = 0;
   {
@@ -890,7 +878,7 @@ int main() {
     ASSERT(task.current_coro_handle_.done());
   }
   ASSERT(value == 42);
-  ASSERT(debug_coro_promise::debug_coro_leak.empty());
+  check_coro_leak();
 
   value = 0;
   {
@@ -898,7 +886,7 @@ int main() {
     (void)task;
   }
   ASSERT(value == 0);
-  ASSERT(debug_coro_promise::debug_coro_leak.empty());
+  check_coro_leak();
 
   {
     auto child = child_without_executor(value);
@@ -908,7 +896,7 @@ int main() {
     ASSERT(task.current_coro_handle_.done());
   }
   ASSERT(value == 42);
-  ASSERT(debug_coro_promise::debug_coro_leak.empty());
+  check_coro_leak();
 
   value = 0;
   {
@@ -920,6 +908,6 @@ int main() {
     executor.poll_one();
     ASSERT(value == 42);
   }
-  ASSERT(debug_coro_promise::debug_coro_leak.empty());
+  check_coro_leak();
   return 0;
 }
