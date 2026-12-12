@@ -289,6 +289,13 @@ if (CORO_BUILD_TEST AND NOT CORO_SINGLE_THREAD)
     endif ()
 
     set_tests_properties(${PROJECT_NAME}_asio_adaptor PROPERTIES TIMEOUT 120)
+
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if (Python3_Interpreter_FOUND)
+        add_test(NAME ${PROJECT_NAME}_debugger_script
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test/debugger_test.py")
+        set_tests_properties(${PROJECT_NAME}_debugger_script PROPERTIES TIMEOUT 30 LABELS unit)
+    endif ()
 endif ()
 
 if (CORO_BUILD_TEST)

@@ -6,6 +6,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+from debugger_smoke import extract_leaf_id
+
 
 spec = importlib.util.spec_from_file_location(
     "coro_debug", Path(__file__).resolve().parents[1] / "tools/debugger/coro_debug.py"
@@ -151,6 +153,16 @@ class DebuggerTest(unittest.TestCase):
         section.GetByteSize.return_value = 6000
         with self.assertRaisesRegex(RuntimeError, "unreadable source string"):
             backend.string(16)
+
+    def test_backtrace_cannot_replace_coro_list(self):
+        rows = [f"id:{i} frame=0xab [live] debug_{name} at coro_debug.cpp:42"
+                for i, name in enumerate(("leaf", "middle", "root"), 1)]
+        trace = "\n".join(f"#{depth} {row}" for depth, row in enumerate(rows))
+        self.assertEqual(extract_leaf_id("\n".join(rows) + "\n" + trace), 1)
+        for missing in rows:
+            output = "\n".join(row for row in rows if row != missing) + "\n" + trace
+            with self.subTest(missing=missing), self.assertRaisesRegex(SystemExit, "missing live coroutine"):
+                extract_leaf_id(output)
 
     def test_invalid_arguments(self):
         for command, args in [("list", "extra"), ("bt", ""), ("bt", "id:7"), ("bt", "resume()")]:

@@ -12,40 +12,15 @@
 #include <utility>
 #include <vector>
 
+#include "alloc_hook.hpp"
 #include "assert_def.h"
 #include "coro/coro.hpp"
 #include "coro/executor_loop.hpp"
 #include "coro/when.hpp"
 #include "log.h"
-#include "noinline.hpp"
 #include "utils.hpp"
 
 using namespace coro;
-
-#ifndef CORO_DISABLE_EXCEPTION
-namespace {
-bool fail_debug_mutex_allocation = false;
-}
-
-CORO_TEST_NOINLINE void* operator new(std::size_t size) {
-  if (fail_debug_mutex_allocation && size == sizeof(std::mutex)) {
-    fail_debug_mutex_allocation = false;
-    throw std::bad_alloc();
-  }
-  if (auto* memory = std::malloc(size ? size : 1)) {
-    return memory;
-  }
-  throw std::bad_alloc();
-}
-
-CORO_TEST_NOINLINE void operator delete(void* memory) noexcept {
-  std::free(memory);
-}
-
-CORO_TEST_NOINLINE void operator delete(void* memory, std::size_t) noexcept {
-  std::free(memory);
-}
-#endif
 
 std::coroutine_handle<> debug_leaf_handle;
 
@@ -144,7 +119,8 @@ template <typename T>
 void test_debug_registration_failure() {
   for (int i = 0; i < 2; ++i) {
     int live = 0;
-    fail_debug_mutex_allocation = true;
+    test_alloc_hook::current.fail_match_size = sizeof(std::mutex);
+    test_alloc_hook::current.fail_enabled = true;
     bool caught = false;
     try {
       auto task = debug_creation_failure<T>(debug_creation_parameter{live});
@@ -152,15 +128,16 @@ void test_debug_registration_failure() {
       caught = true;
     }
     ASSERT(caught);
-    ASSERT(!fail_debug_mutex_allocation);
+    ASSERT(!test_alloc_hook::current.fail_enabled);
+    test_alloc_hook::current.fail_match_size = 0;
     ASSERT(live == 0);
     ASSERT(detail::async_debug_registry::head_ == nullptr);
-    ASSERT(debug_coro_promise::debug_coro_leak.empty());
+    check_coro_leak();
   }
 }
 #endif
 
-// Stable breakpoint for debugger integration tests, with all three frames alive.
+// Stable breakpoint for test/debugger_smoke.py, with debug_leaf -> debug_middle -> debug_root live.
 extern "C" void coro_debug_checkpoint() {
   ASSERT(debug_leaf_handle);
 }
