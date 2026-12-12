@@ -675,6 +675,24 @@ void test_fixed_thread_dispatch_context() {
   ASSERT(retained.use_count() == 1);  // Only the local callback retains the resource.
 }
 
+template <typename EXECUTOR>
+void test_dispatch_after_driver_exit() {
+  // Successive threads may reuse any previous driver's TLS storage.
+  std::array<EXECUTOR, 16> executors;
+  for (std::size_t i = 0; i < executors.size(); ++i) {
+    std::thread driver([&, i] {
+      ASSERT(executors[i].poll_one() == 0);
+      executors[i].stop();
+      for (std::size_t j = 0; j < i; ++j) {
+        executors[j].dispatch([] {
+          ASSERT(false);
+        });
+      }
+    });
+    driver.join();
+  }
+}
+
 void test_loop_dispatch_after_stop() {
   executor_loop exec;
   executor& scheduler = exec;
@@ -1402,6 +1420,8 @@ int main() {
   test_post_racing_with_stop(true);
   test_fixed_thread_dispatch_context<executor_poll>();
   test_fixed_thread_dispatch_context<executor_loop>();
+  test_dispatch_after_driver_exit<executor_poll>();
+  test_dispatch_after_driver_exit<executor_loop>();
   test_loop_dispatch_after_stop();
   test_nested_loop_preserves_thread_context();
   test_nested_distinct_loop_context();

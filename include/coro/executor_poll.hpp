@@ -3,7 +3,9 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
+#include <limits>
 #include <utility>
 
 #include "executor_base.hpp"
@@ -11,13 +13,35 @@
 namespace coro {
 
 class executor_poll : public executor_base {
+ private:
+  // Use distinct sentinels for an unbound executor and a thread that has never driven one.
+  static constexpr auto no_driver = (std::numeric_limits<std::uintptr_t>::max)();
+  inline static constinit thread_local std::uintptr_t driver_token_ = no_driver;
+
+  // TLS addresses and thread ids can be reused after a driver exits.
+  static std::uintptr_t allocate_driver_token() noexcept {
+    static std::atomic<std::uintptr_t> next{1};
+    auto token = next.load(std::memory_order_relaxed);
+    do {
+      if (token == no_driver) {
+        std::terminate();  // Exhausted the token space. Never reuse a previous driver's identity.
+      }
+    } while (!next.compare_exchange_weak(token, token + 1, std::memory_order_relaxed));
+    return token;
+  }
+
  protected:
   std::atomic<std::uintptr_t> running_thread_token_{0};
 
   static std::uintptr_t current_thread_token() noexcept {
-    // Each live thread has distinct storage; compare only its address, without hashing or dynamic initialization.
-    static thread_local unsigned char token;
-    return reinterpret_cast<std::uintptr_t>(&token);
+    if (driver_token_ == no_driver) {
+      driver_token_ = allocate_driver_token();
+    }
+    return driver_token_;
+  }
+
+  bool on_driver_thread() const noexcept {
+    return running_thread_token_.load(std::memory_order_acquire) == driver_token_;
   }
 
   void ensure_running_thread_token() noexcept {
@@ -56,7 +80,7 @@ class executor_poll : public executor_base {
     if (!fn) {
       return;
     }
-    if (running_thread_token_.load(std::memory_order_acquire) == current_thread_token()) {
+    if (on_driver_thread()) {
       fn();
     } else {
       post(std::move(fn));
