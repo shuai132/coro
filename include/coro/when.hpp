@@ -393,7 +393,8 @@ struct when_all_vector_state {
   std::exception_ptr exception;
 #endif
 
-  void finish_one_locked(std::unique_lock<when_mutex>& lock) {
+  void finish_one() {
+    std::unique_lock<when_mutex> lock(mtx);
     if (++completed_count == total_count && parent_handle) {
       auto h = std::exchange(parent_handle, {});
       lock.unlock();
@@ -401,18 +402,17 @@ struct when_all_vector_state {
     }
   }
 
-  void finish_one() {
-    std::unique_lock<when_mutex> lock(mtx);
-    finish_one_locked(lock);
-  }
-
 #ifndef CORO_DISABLE_EXCEPTION
   void set_exception(std::exception_ptr ex) {
-    std::unique_lock<when_mutex> lock(mtx);
-    if (!exception) {
-      exception = std::move(ex);
+    {
+      std::lock_guard<when_mutex> lock(mtx);
+      if (!exception) {
+        exception = std::move(ex);
+      }
     }
-    finish_one_locked(lock);
+    // A discarded exception can run user code. Release it unlocked before resuming the parent.
+    ex = nullptr;
+    finish_one();
   }
 #endif
 };
@@ -424,10 +424,10 @@ awaitable<void> when_all_vector_task(size_t index, awaitable<T> task, shared_ptr
   try {
 #endif
     if constexpr (std::is_void_v<T>) {
-      co_await std::move(task);
+      co_await awaitable<T>{std::move(task)};
     } else {
       // Each child owns one slot. Construct the value outside the state lock.
-      state->results[index].emplace(co_await std::move(task));
+      state->results[index].emplace(co_await awaitable<T>{std::move(task)});
     }
     state->finish_one();
 #ifndef CORO_DISABLE_EXCEPTION
@@ -435,7 +435,7 @@ awaitable<void> when_all_vector_task(size_t index, awaitable<T> task, shared_ptr
     failure = std::current_exception();
   }
   if (failure) {
-    state->set_exception(std::move(failure));
+    state->set_exception(std::exchange(failure, {}));
   }
 #endif
 }
@@ -462,16 +462,17 @@ struct when_all_vector_awaiter {
   }
 
   return_type await_resume() {
+    // Release the slots on return or unwind, even if the last child is resuming us inline.
+    [[maybe_unused]] auto results = std::move(state->results);
 #ifndef CORO_DISABLE_EXCEPTION
-    if (state->exception) {
-      auto error = std::exchange(state->exception, {});
+    if (auto error = std::exchange(state->exception, {})) {
       std::rethrow_exception(error);
     }
 #endif
     if constexpr (!std::is_void_v<T>) {
       std::vector<T> out;
-      out.reserve(state->results.size());
-      for (auto& slot : state->results) {
+      out.reserve(results.size());
+      for (auto& slot : results) {
         out.push_back(std::move(*slot));
       }
       return out;
@@ -860,13 +861,11 @@ struct when_any_vector_state {
     }
   }
 
-  template <typename U = T>
-    requires(!std::is_void_v<U>)
-  void set_value(size_t index, U&& val) {
+  template <typename U>
+  bool try_store(U&& val) {
     if (!try_claim()) {
-      return;
+      return false;
     }
-    winning_index = index;
 #ifndef CORO_DISABLE_EXCEPTION
     try {
 #endif
@@ -876,20 +875,13 @@ struct when_any_vector_state {
       exception = std::current_exception();
     }
 #endif
-    publish_completion();
-  }
-
-  void set_void(size_t index) {
-    if (try_claim()) {
-      winning_index = index;
-      publish_completion();
-    }
+    return true;
   }
 
 #ifndef CORO_DISABLE_EXCEPTION
   void set_exception(std::exception_ptr ex) {
     if (try_claim()) {
-      exception = std::move(ex);
+      exception = std::exchange(ex, {});
       publish_completion();
     }
   }
@@ -903,18 +895,22 @@ awaitable<void> when_any_vector_task(size_t index, awaitable<T> task, shared_ptr
   try {
 #endif
     if constexpr (std::is_void_v<T>) {
-      co_await std::move(task);
-      state->set_void(index);
-    } else {
-      auto result = co_await std::move(task);
-      state->set_value(index, std::move(result));
+      co_await awaitable<T>{std::move(task)};
+      if (!state->try_claim()) {
+        co_return;
+      }
+    } else if (!state->try_store(co_await awaitable<T>{std::move(task)})) {
+      co_return;
     }
+    // The child frame and the moved-from value must be gone before inline resumption.
+    state->winning_index = index;
+    state->publish_completion();
 #ifndef CORO_DISABLE_EXCEPTION
   } catch (...) {
     failure = std::current_exception();
   }
   if (failure) {
-    state->set_exception(std::move(failure));
+    state->set_exception(std::exchange(failure, {}));
   }
 #endif
 }
@@ -941,14 +937,20 @@ struct when_any_vector_awaiter {
 
   return_type await_resume() {
 #ifndef CORO_DISABLE_EXCEPTION
-    if (state->exception) {
-      auto error = std::exchange(state->exception, {});
+    if (auto error = std::exchange(state->exception, {})) {
       std::rethrow_exception(error);
     }
 #endif
     if constexpr (std::is_void_v<T>) {
       return state->winning_index;
     } else {
+      // Losing tasks may keep the state alive after the parent consumes the winner.
+      struct cleanup {
+        std::optional<T>& slot;
+        ~cleanup() {
+          slot.reset();
+        }
+      } release{state->result};
       return {state->winning_index, std::move(*state->result)};
     }
   }

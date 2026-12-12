@@ -577,7 +577,7 @@ void test_when_any_vector_reentrancy([[maybe_unused]] bool fail) {
   auto state = detail::make_shared<detail::when_any_vector_state<reentrant_vector_value>>();
   detail::when_any_vector_awaiter<reentrant_vector_value> waiter{state};
   auto finish_sibling = [&] {
-    state->set_value(1, reentrant_vector_value{});
+    ASSERT(!state->try_store(reentrant_vector_value{}));
     ASSERT(!waiter.await_ready());
 #ifndef CORO_DISABLE_EXCEPTION
     if (fail) {
@@ -585,7 +585,8 @@ void test_when_any_vector_reentrancy([[maybe_unused]] bool fail) {
     }
 #endif
   };
-  state->set_value(0, reentrant_vector_value{finish_sibling});
+  ASSERT(state->try_store(reentrant_vector_value{finish_sibling}));
+  state->publish_completion();
   ASSERT(waiter.await_ready());
 #ifndef CORO_DISABLE_EXCEPTION
   if (fail) {
@@ -599,6 +600,7 @@ void test_when_any_vector_reentrancy([[maybe_unused]] bool fail) {
   }
 #endif
   ASSERT(waiter.await_resume().first == 0);
+  ASSERT(!state->result);
 }
 
 // Hold the winning result's move constructor open while the parent checks readiness.

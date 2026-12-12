@@ -231,25 +231,40 @@ async<T> child_with_frame_parameter([[maybe_unused]] frame_parameter parameter, 
 }
 
 template <bool ANY, typename T>
+auto combine_vector(async<T> task) {
+  std::vector<async<T>> tasks;
+  tasks.push_back(std::move(task));
+  if constexpr (ANY) {
+    return when_any(std::move(tasks));
+  } else {
+    return when_all(std::move(tasks));
+  }
+}
+
+template <bool ANY, typename T>
 async<void> await_child_frame_cleanup(bool delayed, bool fail, bool& completed) {
   int live = 0;
-  bool caught = false;
+  for (bool vector_input : {false, true}) {
+    bool caught = false;
 #ifndef CORO_DISABLE_EXCEPTION
-  try {
+    try {
 #endif
-    if constexpr (ANY) {
-      co_await when_any(child_with_frame_parameter<T>(frame_parameter{live}, delayed, fail));
-    } else {
-      co_await when_all(child_with_frame_parameter<T>(frame_parameter{live}, delayed, fail));
+      if (vector_input) {
+        co_await combine_vector<ANY>(child_with_frame_parameter<T>(frame_parameter{live}, delayed, fail));
+      } else if constexpr (ANY) {
+        co_await when_any(child_with_frame_parameter<T>(frame_parameter{live}, delayed, fail));
+      } else {
+        co_await when_all(child_with_frame_parameter<T>(frame_parameter{live}, delayed, fail));
+      }
+#ifndef CORO_DISABLE_EXCEPTION
+    } catch (const std::runtime_error& error) {
+      ASSERT(std::string_view(error.what()) == "child frame failure");
+      caught = true;
     }
-#ifndef CORO_DISABLE_EXCEPTION
-  } catch (const std::runtime_error& error) {
-    ASSERT(std::string_view(error.what()) == "child frame failure");
-    caught = true;
-  }
 #endif
-  ASSERT(caught == fail);
-  ASSERT(live == 0);
+    ASSERT(caught == fail);
+    ASSERT(live == 0);
+  }
   completed = true;
 }
 
@@ -356,6 +371,15 @@ async<void> await_result_cleanup(bool delayed, bool& completed) {
     } else {
       auto result = co_await when_all(child_with_tracked_result(live, delayed));
       ASSERT(result.live == &live);
+    }
+  }
+  ASSERT(live == 0);
+  {
+    auto result = co_await combine_vector<ANY>(child_with_tracked_result(live, delayed));
+    if constexpr (ANY) {
+      ASSERT(result.second.live == &live);
+    } else {
+      ASSERT(result.front().live == &live);
     }
   }
   ASSERT(live == 0);
@@ -611,6 +635,14 @@ async<void> await_exception_cleanup(bool delayed, bool& completed) {
     }
   } catch (const tracked_failure& error) {
     ASSERT(error.live == &live);
+    caught = true;
+  }
+  ASSERT(caught);
+  ASSERT(live == 0);
+  caught = false;
+  try {
+    co_await combine_vector<ANY>(child_with_tracked_failure<T>(live, delayed));
+  } catch (const tracked_failure&) {
     caught = true;
   }
   ASSERT(caught);
