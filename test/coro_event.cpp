@@ -240,7 +240,23 @@ async<void> run_all_tests() {
   LOG("\n=== All Event Tests Passed ===");
 }
 
+// Destruction after a ready wait must be safe even before joining the signaling thread.
+void test_destroy_after_ready_wait() {
+  std::thread worker;
+  {
+    event_mt evt;
+    worker = std::thread([&evt] {
+      evt.set();
+    });
+    ASSERT(test_helpers::wait_until_sync([&] {
+      return evt.wait().await_ready();
+    }));
+  }
+  worker.join();
+}
+
 int main() {
+  test_destroy_after_ready_wait();
   test_event_lock_failure();
   check_registration_lifetime(event_registration_lifetime);
   event_multi_thread_test();

@@ -84,6 +84,8 @@ struct event_t {
   explicit event_t(bool initially_set) : set_(initially_set) {}
 
   ~event_t() {
+    // A lock-free ready check can succeed before set() releases the mutex.
+    std::lock_guard<MUTEX> lock(mutex_);
     assert(head_ == nullptr);
     assert(tail_ == nullptr);
   }

@@ -42,6 +42,8 @@ struct wait_group_t {
   wait_group_t() : counter_(0), head_(nullptr), tail_(nullptr) {}
 
   ~wait_group_t() {
+    // A lock-free ready check can succeed before done() releases the mutex.
+    std::lock_guard<MUTEX> lock(mutex_);
     assert(counter_.load(std::memory_order_relaxed) == 0);
     assert(head_ == nullptr);
     assert(tail_ == nullptr);
@@ -74,18 +76,13 @@ struct wait_group_t {
     }
 
     // Resume all waiting coroutines outside the lock
-    if (nodes_to_resume) {
-      waiter_node* node = nodes_to_resume;
-      while (node) {
-        auto next_handle = node->handle;
-        auto* next_exec = node->exec;
-        waiter_node* next_node = node->next;
-
-        if (node->registration_.notify()) {
-          detail::post_resume_via(next_exec, next_handle);
-        }
-
-        node = next_node;
+    while (nodes_to_resume) {
+      auto* node = nodes_to_resume;
+      nodes_to_resume = node->next;
+      auto handle = node->handle;
+      auto* exec = node->exec;
+      if (node->registration_.notify()) {
+        detail::post_resume_via(exec, handle);
       }
     }
   }

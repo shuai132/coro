@@ -178,7 +178,24 @@ async<void> run_all_tests(executor& exec1, executor& exec2, std::thread::id exec
   LOG("=== All Wait Group Multi-Thread Tests PASSED! ===");
 }
 
+// Destruction after a ready wait must be safe even before joining the signaling thread.
+void test_destroy_after_ready_wait() {
+  std::thread worker;
+  {
+    wait_group_mt wg;
+    wg.add(1);
+    worker = std::thread([&wg] {
+      wg.done();
+    });
+    ASSERT(test_helpers::wait_until_sync([&] {
+      return wg.wait().await_ready();
+    }));
+  }
+  worker.join();
+}
+
 int main() {
+  test_destroy_after_ready_wait();
   LOG("Wait Group Multi-Thread test init");
 
   {
